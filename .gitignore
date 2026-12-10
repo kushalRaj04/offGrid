@@ -1,0 +1,55 @@
+# Virtual environments
+venv/
+.venv/
+env/
+ENV/
+
+# Python caches & build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+build/
+dist/
+
+# Environment & credentials (keep .env.example)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+*credentials*
+
+# Local AI model weights & binary artifacts
+models/
+*.gguf
+*.bin
+*.onnx
+*.onnx.json
+*.safetensors
+*.pt
+*.pth
+*.tgt
+
+# Personal databases, logs & uploaded/local PDFs
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.log
+*.pdf
+uploads/
+
+# OS & editor temporary files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*.tmp
+*.bak
+.vscode/
+.idea/

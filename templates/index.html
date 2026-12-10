@@ -1,0 +1,501 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="description" content="offGrid is a privacy-focused, locally running AI assistant powered by OpenSet-LLM. It enables users to interact with an AI model locally without depending on external AI APIs.">
+  <title>offGrid — Your AI. Your Machine. Your Rules.</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+</head>
+<body>
+  <div class="app-shell" id="app-shell">
+    <!-- Mobile backdrop -->
+    <div class="sidebar-backdrop" id="sidebar-backdrop" aria-hidden="true"></div>
+
+    <!-- Sidebar -->
+    <aside class="sidebar" id="sidebar" aria-label="Conversation history">
+      <div class="sidebar-header">
+        <div class="brand">
+          <div class="brand-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="3" width="7" height="7" rx="1.5"/>
+              <rect x="14" y="3" width="7" height="7" rx="1.5"/>
+              <rect x="3" y="14" width="7" height="7" rx="1.5"/>
+              <path d="M17.5 14v7M14 17.5h7"/>
+            </svg>
+          </div>
+          <div class="brand-text">
+            <span class="brand-title">offGrid</span>
+            <span class="brand-subtitle">Your AI. Your Machine.</span>
+          </div>
+        </div>
+        <button class="icon-btn" id="close-sidebar-btn" type="button" title="Collapse sidebar" aria-label="Collapse sidebar">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="3" width="18" height="18" rx="2"/>
+            <line x1="9" y1="3" x2="9" y2="21"/>
+          </svg>
+        </button>
+      </div>
+
+      <div class="sidebar-actions">
+        <button class="new-chat-btn" id="new-chat-btn" type="button">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="12" y1="5" x2="12" y2="19"/>
+            <line x1="5" y1="12" x2="19" y2="12"/>
+          </svg>
+          <span>New chat</span>
+        </button>
+
+        <div class="sidebar-search-wrap">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="11" cy="11" r="8"/>
+            <line x1="21" y1="21" x2="16.65" y2="16.65"/>
+          </svg>
+          <input
+            type="search"
+            id="chat-search-input"
+            class="sidebar-search-input"
+            placeholder="Search conversations..."
+            aria-label="Search conversations"
+          >
+        </div>
+      </div>
+
+      <div class="sidebar-section-label">Conversations</div>
+
+      <nav class="history-list" id="history-list" aria-label="Saved chats">
+        <!-- Populated by JS -->
+      </nav>
+
+      <div class="sidebar-footer">
+        <button class="status-pill" id="engine-status-btn" type="button" title="Click to re-check local OpenSet LLM and voice status">
+          <span class="status-dot" id="status-dot"></span>
+          <span class="status-text" id="status-text">Checking local LLM...</span>
+        </button>
+
+        <div class="footer-controls footer-controls-3">
+          <button class="footer-btn" id="dashboard-nav-btn" type="button" title="Open performance dashboard">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3 3v18h18"/>
+              <path d="M7 14l4-4 4 3 5-7"/>
+            </svg>
+            <span>Metrics</span>
+          </button>
+
+          <button class="footer-btn" id="settings-btn" type="button" title="Model, voice & prompt settings">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="3"/>
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+            </svg>
+            <span>Settings</span>
+          </button>
+
+          <button class="footer-btn" id="theme-toggle-btn" type="button" title="Toggle dark/light theme">
+            <svg id="theme-icon-sun" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="5"/>
+              <line x1="12" y1="1" x2="12" y2="3"/>
+              <line x1="12" y1="21" x2="12" y2="23"/>
+              <line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/>
+              <line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/>
+              <line x1="1" y1="12" x2="3" y2="12"/>
+              <line x1="21" y1="12" x2="23" y2="12"/>
+              <line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/>
+              <line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/>
+            </svg>
+            <svg id="theme-icon-moon" class="hidden" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+            </svg>
+            <span id="theme-label">Light</span>
+          </button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Area -->
+    <main class="chat-main" id="drop-zone">
+      <!-- Drag & Drop Overlay -->
+      <div class="drop-overlay hidden" id="drop-overlay" aria-hidden="true">
+        <div class="drop-overlay-card">
+          <svg viewBox="0 0 24 24" width="36" height="36" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+            <polyline points="14 2 14 8 20 8"/>
+            <line x1="12" y1="18" x2="12" y2="12"/>
+            <polyline points="9 15 12 12 15 15"/>
+          </svg>
+          <strong>Drop PDF to index locally</strong>
+          <span>Text is extracted and searched offline inside this chat</span>
+        </div>
+      </div>
+
+      <header class="topbar">
+        <div class="topbar-left">
+          <button class="icon-btn" id="open-sidebar-btn" type="button" title="Open sidebar" aria-label="Open sidebar">
+            <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="3" y1="6" x2="21" y2="6"/>
+              <line x1="3" y1="12" x2="21" y2="12"/>
+              <line x1="3" y1="18" x2="21" y2="18"/>
+            </svg>
+          </button>
+
+          <div class="topbar-title-wrap">
+            <h1 class="chat-title" id="chat-title" title="Click to rename conversation">New Chat</h1>
+            <span class="model-badge" id="model-badge" title="Local OpenSet LLM inference">
+              <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="4" y="4" width="16" height="16" rx="2"/>
+                <rect x="9" y="9" width="6" height="6"/>
+              </svg>
+              <span>OpenSet LLM 2B · Local</span>
+            </span>
+          </div>
+        </div>
+
+        <div class="topbar-actions">
+          <div class="view-switcher" role="tablist" aria-label="Workspace view">
+            <button class="view-tab active" id="tab-chat-btn" type="button" role="tab" aria-selected="true">Chat</button>
+            <button class="view-tab" id="tab-dashboard-btn" type="button" role="tab" aria-selected="false">Dashboard</button>
+          </div>
+
+          <button class="topbar-btn" id="export-chat-btn" type="button" title="Export conversation as Markdown">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+              <polyline points="7 10 12 15 17 10"/>
+              <line x1="12" y1="15" x2="12" y2="3"/>
+            </svg>
+            <span class="btn-label-desktop">Export</span>
+          </button>
+
+          <button class="topbar-btn" id="header-new-chat-btn" type="button" title="Start a new conversation">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 5v14M5 12h14"/>
+            </svg>
+            <span class="btn-label-desktop">New</span>
+          </button>
+
+          <button class="topbar-btn danger-ghost" id="clear-chat-btn" type="button" title="Clear messages in current chat">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="3 6 5 6 21 6"/>
+              <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>
+              <path d="M10 11v6M14 11v6"/>
+            </svg>
+            <span class="btn-label-desktop">Clear</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- Chat View -->
+      <div class="workspace-view" id="chat-view">
+        <section class="messages-viewport" id="messages-viewport" aria-live="polite">
+          <div class="messages-container" id="messages-container">
+            <!-- Welcome screen or message bubbles injected here -->
+          </div>
+        </section>
+
+        <!-- Composer -->
+        <footer class="composer-wrap">
+          <div class="composer-inner">
+            <div class="error-banner hidden" id="error-banner" role="alert">
+              <div class="error-banner-content">
+                <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="12" cy="12" r="10"/>
+                  <line x1="12" y1="8" x2="12" y2="12"/>
+                  <line x1="12" y1="16" x2="12.01" y2="16"/>
+                </svg>
+                <span id="error-banner-text">Something went wrong.</span>
+              </div>
+              <div class="error-banner-actions">
+                <button class="banner-btn" id="retry-btn" type="button">Retry</button>
+                <button class="banner-close" id="dismiss-error-btn" type="button" aria-label="Dismiss error">&times;</button>
+              </div>
+            </div>
+
+            <!-- Attached PDFs Strip -->
+            <div class="attachments-bar hidden" id="attachments-bar">
+              <div class="attachments-list" id="attachments-list"></div>
+              <label class="rag-toggle" title="Include matching PDF excerpts in prompts">
+                <input type="checkbox" id="use-docs-checkbox" checked>
+                <span>Use PDF context</span>
+              </label>
+            </div>
+
+            <!-- Voice Recording / Status Strip -->
+            <div class="voice-banner hidden" id="voice-banner">
+              <span class="voice-pulse"></span>
+              <span id="voice-banner-text">Recording locally...</span>
+              <span class="voice-timer" id="voice-timer">00:00</span>
+              <button class="banner-btn" id="voice-cancel-btn" type="button">Cancel</button>
+            </div>
+
+            <form class="composer-box" id="chat-form">
+              <input type="file" id="pdf-file-input" accept=".pdf,application/pdf" class="hidden" multiple>
+              <button
+                class="composer-tool-btn"
+                id="attach-pdf-btn"
+                type="button"
+                title="Upload PDF for local document Q&A"
+                aria-label="Upload PDF"
+              >
+                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/>
+                </svg>
+              </button>
+
+              <textarea
+                id="message-input"
+                rows="1"
+                placeholder="Ask anything or upload a PDF (100% offline)..."
+                aria-label="Message input"
+                autocomplete="off"
+              ></textarea>
+
+              <div class="composer-buttons">
+                <button
+                  class="composer-tool-btn speaker-toggle-btn"
+                  id="auto-speak-btn"
+                  type="button"
+                  title="Auto-speak AI replies (OFF) — click to enable"
+                  aria-label="Toggle auto-speak"
+                  aria-pressed="false"
+                >
+                  <svg id="speaker-icon-on" class="hidden" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
+                    <path d="M15.54 8.46a5 5 0 0 1 0 7.07"/>
+                    <path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>
+                  </svg>
+                  <svg id="speaker-icon-off" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
+                    <line x1="23" y1="9" x2="17" y2="15"/>
+                    <line x1="17" y1="9" x2="23" y2="15"/>
+                  </svg>
+                </button>
+
+                <button
+                  class="composer-tool-btn mic-btn"
+                  id="mic-btn"
+                  type="button"
+                  title="Voice input (local Whisper STT)"
+                  aria-label="Voice input"
+                >
+                  <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/>
+                    <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+                    <line x1="12" y1="19" x2="12" y2="23"/>
+                    <line x1="8" y1="23" x2="16" y2="23"/>
+                  </svg>
+                </button>
+
+                <button
+                  class="stop-btn hidden"
+                  id="stop-btn"
+                  type="button"
+                  title="Stop generating"
+                  aria-label="Stop generating"
+                >
+                  <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true">
+                    <rect x="6" y="6" width="12" height="12" rx="2"/>
+                  </svg>
+                </button>
+
+                <button
+                  class="send-btn"
+                  id="send-btn"
+                  type="submit"
+                  title="Send message"
+                  aria-label="Send message"
+                  disabled
+                >
+                  <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <line x1="12" y1="19" x2="12" y2="5"/>
+                    <polyline points="5 12 12 5 19 12"/>
+                  </svg>
+                </button>
+              </div>
+            </form>
+
+            <p class="composer-hint">
+              <span>Enter to send · Shift+Enter for new line · Drop PDFs to query · 100% offline local inference</span>
+            </p>
+          </div>
+        </footer>
+      </div>
+
+      <!-- Performance Dashboard View -->
+      <section class="workspace-view hidden dashboard-view" id="dashboard-view" aria-label="Performance Dashboard">
+        <div class="dashboard-inner">
+          <div class="dashboard-header">
+            <div>
+              <h2>offGrid Performance Dashboard</h2>
+              <p>Real-time system health, OpenSet-LLM throughput, PDF indexing, and local voice latency.</p>
+            </div>
+            <div class="dashboard-actions">
+              <button class="secondary-btn" id="refresh-metrics-btn" type="button">Refresh</button>
+              <button class="danger-outline-btn" id="reset-metrics-btn" type="button">Reset History</button>
+            </div>
+          </div>
+
+          <div class="kpi-grid" id="kpi-grid">
+            <div class="kpi-card">
+              <span class="kpi-label">Avg Generation Speed</span>
+              <strong class="kpi-value" id="kpi-avg-tps">-- tok/s</strong>
+              <span class="kpi-sub" id="kpi-peak-tps">Peak: -- tok/s</span>
+            </div>
+            <div class="kpi-card">
+              <span class="kpi-label">Avg First Token (TTFT)</span>
+              <strong class="kpi-value" id="kpi-avg-ttft">-- ms</strong>
+              <span class="kpi-sub" id="kpi-avg-total">Avg total: -- ms</span>
+            </div>
+            <div class="kpi-card">
+              <span class="kpi-label">CPU Utilization</span>
+              <strong class="kpi-value" id="kpi-cpu">-- %</strong>
+              <span class="kpi-sub" id="kpi-cores">-- cores</span>
+            </div>
+            <div class="kpi-card">
+              <span class="kpi-label">Memory (RAM)</span>
+              <strong class="kpi-value" id="kpi-ram">-- GB</strong>
+              <span class="kpi-sub" id="kpi-ram-proc">LLM RSS: -- MB</span>
+            </div>
+          </div>
+
+          <div class="dashboard-grid-2">
+            <div class="panel-card">
+              <div class="panel-header">
+                <h3>Throughput History (tok/s)</h3>
+                <span class="panel-meta" id="chart-tps-meta">Last 20 LLM runs</span>
+              </div>
+              <div class="chart-wrap" id="tps-chart-wrap">
+                <div class="chart-empty">Send a chat message to record local inference metrics.</div>
+              </div>
+            </div>
+
+            <div class="panel-card">
+              <div class="panel-header">
+                <h3>Local Engines &amp; Storage</h3>
+                <span class="panel-meta" id="uptime-meta">Uptime: --</span>
+              </div>
+              <div class="engine-status-list" id="engine-status-list">
+                <!-- Populated by JS -->
+              </div>
+            </div>
+          </div>
+
+          <div class="panel-card">
+            <div class="panel-header">
+              <h3>Recent Local Inference &amp; Tool Runs</h3>
+              <span class="panel-meta" id="runs-count-meta">0 runs</span>
+            </div>
+            <div class="table-scroll">
+              <table class="metrics-table">
+                <thead>
+                  <tr>
+                    <th>Type</th>
+                    <th>Model / Engine</th>
+                    <th>Tokens (In / Out)</th>
+                    <th>TTFT</th>
+                    <th>Total Time</th>
+                    <th>Speed</th>
+                    <th>Status</th>
+                  </tr>
+                </thead>
+                <tbody id="runs-table-body">
+                  <tr><td colspan="7" class="table-empty">No telemetry recorded yet.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Settings Modal -->
+  <div class="modal-backdrop hidden" id="settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="settings-title">Local Assistant Settings</h2>
+        <button class="icon-btn" id="close-settings-btn" type="button" aria-label="Close settings">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-group">
+          <label for="system-prompt-input">System Prompt</label>
+          <textarea id="system-prompt-input" rows="3" placeholder="Customize how the assistant behaves..."></textarea>
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label for="temperature-input">Temperature: <strong id="temperature-value">0.7</strong></label>
+            <input id="temperature-input" type="range" min="0" max="1.5" step="0.1" value="0.7">
+          </div>
+          <div class="form-group">
+            <label for="max-tokens-input">Max Tokens</label>
+            <input id="max-tokens-input" type="number" min="64" max="4096" step="64" value="1024">
+          </div>
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label for="voice-speed-input">TTS Speech Speed: <strong id="voice-speed-value">1.0x</strong></label>
+            <input id="voice-speed-input" type="range" min="0.7" max="1.5" step="0.05" value="1.0">
+          </div>
+          <div class="form-group checkbox-group">
+            <label class="checkbox-label">
+              <input type="checkbox" id="stream-toggle-input" checked>
+              <span>Stream responses (SSE)</span>
+            </label>
+            <label class="checkbox-label">
+              <input type="checkbox" id="voice-autosend-input">
+              <span>Auto-send after voice STT</span>
+            </label>
+          </div>
+        </div>
+        <div class="modal-danger-zone">
+          <div>
+            <strong>Clear all saved conversations</strong>
+            <p>Deletes all chat history and uploaded PDF indexes stored locally.</p>
+          </div>
+          <button class="danger-outline-btn" id="clear-all-history-btn" type="button">Delete All</button>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="secondary-btn" id="reset-settings-btn" type="button">Reset Defaults</button>
+        <button class="primary-btn" id="save-settings-btn" type="button">Save Settings</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Rename Modal -->
+  <div class="modal-backdrop hidden" id="rename-modal" role="dialog" aria-modal="true" aria-labelledby="rename-title">
+    <div class="modal-card modal-card-sm">
+      <div class="modal-header">
+        <h2 id="rename-title">Rename Conversation</h2>
+        <button class="icon-btn" id="close-rename-btn" type="button" aria-label="Close rename">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-group">
+          <label for="rename-input">Title</label>
+          <input id="rename-input" type="text" maxlength="120" placeholder="Enter conversation title">
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="secondary-btn" id="cancel-rename-btn" type="button">Cancel</button>
+        <button class="primary-btn" id="save-rename-btn" type="button">Save</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Confirm Clear Modal -->
+  <div class="modal-backdrop hidden" id="confirm-modal" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
+    <div class="modal-card modal-card-sm">
+      <div class="modal-header">
+        <h2 id="confirm-title">Clear conversation?</h2>
+        <button class="icon-btn" id="close-confirm-btn" type="button" aria-label="Close confirmation">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p id="confirm-message">This will remove all messages from the current chat.</p>
+      </div>
+      <div class="modal-footer">
+        <button class="secondary-btn" id="cancel-confirm-btn" type="button">Cancel</button>
+        <button class="danger-btn" id="accept-confirm-btn" type="button">Clear</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="{{ url_for('static', filename='js/app.js') }}"></script>
+</body>
+</html>
