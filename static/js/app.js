@@ -13,7 +13,7 @@
     systemPrompt:
       "You are a helpful, accurate, and concise AI assistant running locally offline.",
     temperature: 0.7,
-    maxTokens: 1024,
+    maxTokens: 512,
     voiceSpeed: 1.0,
     streamResponses: true,
     voiceAutoSend: false,
@@ -1111,15 +1111,27 @@
         </div>`;
     }
 
-    let rafPending = false;
+    let renderTimer = null;
+    let lastRenderAt = 0;
+    const flushBubbleUpdate = () => {
+      renderTimer = null;
+      if (!bubbleEl) return;
+      lastRenderAt = performance.now();
+      bubbleEl.innerHTML = renderMarkdown(streamingMsg.content, true);
+      messagesViewport.scrollTop = messagesViewport.scrollHeight;
+    };
     const scheduleBubbleUpdate = () => {
-      if (rafPending || !bubbleEl) return;
-      rafPending = true;
-      requestAnimationFrame(() => {
-        rafPending = false;
-        bubbleEl.innerHTML = renderMarkdown(streamingMsg.content, true);
-        messagesViewport.scrollTop = messagesViewport.scrollHeight;
-      });
+      if (!bubbleEl) return;
+      const elapsed = performance.now() - lastRenderAt;
+      if (elapsed >= 45) {
+        if (renderTimer) {
+          clearTimeout(renderTimer);
+          renderTimer = null;
+        }
+        requestAnimationFrame(flushBubbleUpdate);
+      } else if (!renderTimer) {
+        renderTimer = setTimeout(() => requestAnimationFrame(flushBubbleUpdate), 45 - elapsed);
+      }
     };
 
     try {
@@ -1194,6 +1206,11 @@
         }
       }
 
+      if (renderTimer) {
+        clearTimeout(renderTimer);
+        renderTimer = null;
+      }
+
       if (streamError) {
         throw new Error(streamError);
       }
@@ -1226,6 +1243,10 @@
       renderMessages();
       checkHealth();
     } finally {
+      if (renderTimer) {
+        clearTimeout(renderTimer);
+        renderTimer = null;
+      }
       activeAbortController = null;
       setGenerating(false);
     }
@@ -1277,6 +1298,10 @@
       showError(err instanceof Error ? err.message : "Completion failed.", true);
       renderMessages();
     } finally {
+      if (renderTimer) {
+        clearTimeout(renderTimer);
+        renderTimer = null;
+      }
       activeAbortController = null;
       setGenerating(false);
     }

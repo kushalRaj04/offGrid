@@ -178,15 +178,15 @@ def rank_chunks(
     return results
 
 
-def build_rag_system_addition(sources: list[dict[str, Any]], max_chars: int = 2400) -> str:
-    """Format retrieved PDF excerpts into a compact context block for OpenSet LLM 2B."""
+def build_rag_system_addition(sources: list[dict[str, Any]], max_chars: int = 1350) -> str:
+    """Format retrieved PDF excerpts into a compact context block for OpenSet-LLM."""
     if not sources:
         return ""
 
     blocks: list[str] = []
     used = 0
     for idx, src in enumerate(sources, start=1):
-        header = f"[Source {idx}: {src['filename']} · Page {src['page_number']}]"
+        header = f"[Source {idx}: {src['filename']} · p.{src['page_number']}]"
         body = src["content"].strip()
         entry = f"{header}\n{body}"
         if used + len(entry) > max_chars and blocks:
@@ -196,8 +196,19 @@ def build_rag_system_addition(sources: list[dict[str, Any]], max_chars: int = 24
 
     joined = "\n\n".join(blocks)
     return (
-        "\n\nRelevant excerpts from the user's locally uploaded PDF documents are provided below. "
-        "Use them to answer accurately and cite [Source N] or the filename/page when referencing them. "
-        "If the answer is not in the excerpts, say so clearly.\n\n"
+        "Use the following local PDF excerpts to answer accurately and cite [Source N]. "
+        "If the answer is not present, say so clearly.\n\n"
         f"{joined}"
     )
+
+
+def build_rag_user_context(
+    sources: list[dict[str, Any]],
+    user_question: str,
+    max_chars: int = 1350,
+) -> str:
+    """Attach retrieved PDF excerpts to the final user prompt so messages[0] stays KV-cached."""
+    context_block = build_rag_system_addition(sources, max_chars=max_chars)
+    if not context_block:
+        return user_question
+    return f"{context_block}\n\nQuestion: {user_question}"

@@ -11,7 +11,7 @@ from flask import Flask, Response, jsonify, render_template, request, stream_wit
 from flask_cors import CORS
 
 from services.pdf_qa import (
-    build_rag_system_addition,
+    build_rag_user_context,
     chunk_pages,
     extract_pdf_pages,
     rank_chunks,
@@ -184,7 +184,7 @@ def _retrieve_document_context(
     conversation_id: str | None,
     use_documents: bool,
 ) -> tuple[list[dict[str, str]], list[dict[str, Any]]]:
-    """Augment system prompt with top matching PDF chunks if documents exist."""
+    """Attach top matching PDF chunks to the latest user turn so system prefix stays KV-cached."""
     if not use_documents:
         return messages, []
 
@@ -192,24 +192,24 @@ def _retrieve_document_context(
     if not chunks:
         return messages, []
 
+    last_user_idx = -1
     last_user = ""
-    for msg in reversed(messages):
-        if msg["role"] == "user":
-            last_user = msg["content"]
+    for idx in range(len(messages) - 1, -1, -1):
+        if messages[idx]["role"] == "user":
+            last_user_idx = idx
+            last_user = messages[idx]["content"]
             break
-    if not last_user:
+    if last_user_idx == -1 or not last_user:
         return messages, []
 
-    ranked = rank_chunks(last_user, chunks, top_k=4)
+    ranked = rank_chunks(last_user, chunks, top_k=3)
     if not ranked:
         return messages, []
 
-    rag_block = build_rag_system_addition(ranked)
     augmented = [dict(m) for m in messages]
-    if augmented and augmented[0]["role"] == "system":
-        augmented[0]["content"] = augmented[0]["content"] + rag_block
-    else:
-        augmented.insert(0, {"role": "system", "content": DEFAULT_SYSTEM_PROMPT + rag_block})
+    augmented[last_user_idx]["content"] = build_rag_user_context(
+        ranked, last_user, max_chars=1350
+    )
 
     compact_sources = [
         {

@@ -130,11 +130,13 @@ cp .env.example .env
 
 ### Option B: Manual Two-Terminal Startup
 
-**Terminal 1 — Start the local OpenSet-LLM server:**
+**Terminal 1 — Start the local OpenSet-LLM server (pass physical core count via `--threads` for fastest CPU speed):**
 
 ```bash
-openset-llm serve --model 2b --no-webui
+openset-llm serve --model 2b --threads "$(nproc --all | awk '{print int($1/2) > 0 ? int($1/2) : 1}')" --no-webui
 ```
+
+*(Or explicitly e.g. `openset-llm serve --model 2b --threads 8 --no-webui` on an 8-core / 16-thread CPU.)*
 
 Verify the model server is responding on `127.0.0.1:8080`:
 
