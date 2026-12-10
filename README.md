@@ -184,7 +184,19 @@ To verify 100% offline behavior:
 
 ## 10. Screenshots
 
-See [docs/screenshots/README.md](docs/screenshots/README.md) for the screenshot checklist and instructions for adding UI captures (`docs/screenshots/`).
+### Dark Mode Chat & Local Metrics
+![offGrid Dark Mode Chat](docs/screenshots/01-chat-dark.png)
+
+### Live SSE Streaming (Dark Mode)
+![offGrid Live Streaming in Dark Mode](docs/screenshots/02-streaming-dark.jpg)
+
+### Light Mode & Structured Markdown Streaming
+![offGrid Light Mode Streaming](docs/screenshots/03-chat-light-streaming.jpg)
+
+### Local Voice Output (Piper TTS Active)
+![offGrid Local Piper TTS Playback](docs/screenshots/04-voice-tts-light.jpg)
+
+See [docs/screenshots/README.md](docs/screenshots/README.md) for screenshot details.
 
 ---
 
