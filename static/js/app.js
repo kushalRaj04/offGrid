@@ -13,7 +13,7 @@
     systemPrompt:
       "You are a helpful, accurate, and concise AI assistant running locally offline.",
     temperature: 0.7,
-    maxTokens: 512,
+    maxTokens: 1024,
     voiceSpeed: 1.0,
     streamResponses: true,
     voiceAutoSend: false,
@@ -22,9 +22,9 @@
 
   const STARTER_PROMPTS = [
     {
-      title: "Explain a concept",
-      desc: "How do ternary & quantized 2B models run fast on CPU?",
-      prompt: "Explain how local quantized LLMs run efficiently on a CPU in simple terms.",
+      title: "Solve math step-by-step",
+      desc: "Exact offline calculator + clean equations & formulas",
+      prompt: "Solve the quadratic equation 2x^2 - 7x + 3 = 0 step by step and verify the roots.",
     },
     {
       title: "Write Python code",
@@ -37,8 +37,8 @@
       prompt: "Summarize the key points and main conclusions from my attached PDF document.",
     },
     {
-      title: "Draft & structure",
-      desc: "Create a structured offline checklist",
+      title: "Compare & structure",
+      desc: "Create a structured offline trade-off table",
       prompt: "Create a concise markdown table comparing local vs cloud AI trade-offs for privacy.",
     },
   ];
@@ -174,6 +174,11 @@
   let recordingTimerId = null;
   let recordingStartedAt = 0;
   let cancelRecordingFlag = false;
+  let voiceBaseText = "";
+  let liveTranscribeTimer = null;
+  let liveTranscribeBusy = false;
+  let liveTranscribePromise = null;
+  let lastLiveChunkCount = 0;
   let activeAudio = null;
   let activeAudioUrl = null;
   let activeSpeakBtn = null;
@@ -230,23 +235,322 @@
     return `${s}s`;
   }
 
-  // Safe Offline Markdown Renderer (with tables + code copy)
+  // Safe Offline LaTeX Math Renderer (Zero External Dependencies)
+  const LATEX_SYMBOLS = {
+    alpha: "α", beta: "β", gamma: "γ", delta: "δ", epsilon: "ε", varepsilon: "ε",
+    zeta: "ζ", eta: "η", theta: "θ", vartheta: "ϑ", iota: "ι", kappa: "κ",
+    lambda: "λ", mu: "μ", nu: "ν", xi: "ξ", pi: "π", varpi: "ϖ",
+    rho: "ρ", sigma: "σ", varsigma: "ς", tau: "τ", upsilon: "υ",
+    phi: "φ", varphi: "ϕ", chi: "χ", psi: "ψ", omega: "ω",
+    Gamma: "Γ", Delta: "Δ", Theta: "Θ", Lambda: "Λ", Xi: "Ξ",
+    Pi: "Π", Sigma: "Σ", Upsilon: "Υ", Phi: "Φ", Psi: "Ψ", Omega: "Ω",
+    times: "×", div: "÷", cdot: "·", pm: "±", mp: "∓", ast: "∗", star: "⋆",
+    leq: "≤", le: "≤", geq: "≥", ge: "≥", neq: "≠", ne: "≠",
+    approx: "≈", equiv: "≡", sim: "∼", simeq: "≃", cong: "≅", propto: "∝",
+    ll: "≪", gg: "≫", infty: "∞", partial: "∂", nabla: "∇",
+    sum: "∑", prod: "∏", coprod: "∐", int: "∫", iint: "∬", iiint: "∭", oint: "∮",
+    forall: "∀", exists: "∃", nexists: "∄", in: "∈", notin: "∉", ni: "∋",
+    subset: "⊂", subseteq: "⊆", supset: "⊃", supseteq: "⊇",
+    cup: "∪", cap: "∩", emptyset: "∅", varnothing: "∅",
+    land: "∧", lor: "∨", lnot: "¬", neg: "¬",
+    to: "→", rightarrow: "→", leftarrow: "←", leftrightarrow: "↔",
+    Rightarrow: "⇒", Leftarrow: "⇐", Leftrightarrow: "⇔", iff: "⇔", implies: "⇒", mapsto: "↦",
+    therefore: "∴", because: "∵", angle: "∠", triangle: "△", perp: "⊥", parallel: "∥",
+    circ: "°", degree: "°", ldots: "…", cdots: "⋯", vdots: "⋮", ddots: "⋱",
+    langle: "⟨", rangle: "⟩", lceil: "⌈", rceil: "⌉", lfloor: "⌊", rfloor: "⌋",
+    quad: " ", qquad: "  ",
+  };
+
+  function readLatexGroup(src, pos) {
+    while (pos < src.length && (src[pos] === " " || src[pos] === "\t")) pos += 1;
+    if (pos >= src.length) return { content: "", next: pos };
+    if (src[pos] === "{") {
+      let depth = 1;
+      let i = pos + 1;
+      while (i < src.length && depth > 0) {
+        if (src[i] === "\\" && i + 1 < src.length) {
+          i += 2;
+          continue;
+        }
+        if (src[i] === "{") depth += 1;
+        else if (src[i] === "}") depth -= 1;
+        i += 1;
+      }
+      return { content: src.slice(pos + 1, Math.max(pos + 1, i - 1)), next: i };
+    }
+    if (src[pos] === "\\") {
+      const m = src.slice(pos).match(/^\\([a-zA-Z]+|.)/);
+      if (m) return { content: m[0], next: pos + m[0].length };
+    }
+    return { content: src[pos], next: pos + 1 };
+  }
+
+  function renderLatexEnv(envName, body) {
+    const rows = body
+      .split(/\\\\/)
+      .map((r) => r.trim())
+      .filter(Boolean);
+    const renderedRows = rows
+      .map((row) => {
+        const cols = row.split("&").map((c) => `<td>${parseLatexFragment(c.trim())}</td>`);
+        return `<tr>${cols.join("")}</tr>`;
+      })
+      .join("");
+    const cls = envName === "cases" ? "math-cases" : "math-matrix";
+    return `<span class="${cls}"><table><tbody>${renderedRows}</tbody></table></span>`;
+  }
+
+  function parseLatexFragment(raw) {
+    let src = String(raw || "").trim();
+    let out = "";
+    let i = 0;
+
+    while (i < src.length) {
+      const ch = src[i];
+
+      if (ch === "\\") {
+        // Escaped punctuation / spacing
+        if (i + 1 < src.length && ",;:! ".includes(src[i + 1])) {
+          out += src[i + 1] === " " || src[i + 1] === ";" ? "&nbsp;" : "&#8201;";
+          i += 2;
+          continue;
+        }
+        if (i + 1 < src.length && "{}%$&_#".includes(src[i + 1])) {
+          out += escapeHtml(src[i + 1]);
+          i += 2;
+          continue;
+        }
+        if (src.startsWith("\\\\", i)) {
+          out += "<br>";
+          i += 2;
+          continue;
+        }
+
+        const cmdMatch = src.slice(i + 1).match(/^[a-zA-Z]+/);
+        if (!cmdMatch) {
+          out += escapeHtml(ch);
+          i += 1;
+          continue;
+        }
+        const cmd = cmdMatch[0];
+        i += 1 + cmd.length;
+
+        if (cmd === "left" || cmd === "right" || cmd === "big" || cmd === "Big") {
+          while (i < src.length && src[i] === " ") i += 1;
+          if (src[i] === ".") {
+            i += 1;
+          } else if (src.startsWith("\\{", i) || src.startsWith("\\}", i)) {
+            out += escapeHtml(src[i + 1]);
+            i += 2;
+          }
+          continue;
+        }
+
+        if (cmd === "begin") {
+          const env = readLatexGroup(src, i);
+          i = env.next;
+          const endToken = `\\end{${env.content}}`;
+          const endIdx = src.indexOf(endToken, i);
+          if (endIdx !== -1) {
+            const inner = src.slice(i, endIdx);
+            out += renderLatexEnv(env.content, inner);
+            i = endIdx + endToken.length;
+            continue;
+          }
+        }
+
+        if (cmd === "frac" || cmd === "dfrac" || cmd === "tfrac") {
+          const num = readLatexGroup(src, i);
+          const den = readLatexGroup(src, num.next);
+          i = den.next;
+          out += `<span class="math-frac"><span class="math-num">${parseLatexFragment(num.content)}</span><span class="math-den">${parseLatexFragment(den.content)}</span></span>`;
+          continue;
+        }
+
+        if (cmd === "sqrt") {
+          let rootHtml = "";
+          while (i < src.length && src[i] === " ") i += 1;
+          if (src[i] === "[") {
+            const closeIdx = src.indexOf("]", i + 1);
+            if (closeIdx !== -1) {
+              rootHtml = `<sup class="math-root-n">${parseLatexFragment(src.slice(i + 1, closeIdx))}</sup>`;
+              i = closeIdx + 1;
+            }
+          }
+          const rad = readLatexGroup(src, i);
+          i = rad.next;
+          out += `<span class="math-sqrt">${rootHtml}<span class="math-radic">√</span><span class="math-radicand">${parseLatexFragment(rad.content)}</span></span>`;
+          continue;
+        }
+
+        if (cmd === "text" || cmd === "mathrm" || cmd === "operatorname") {
+          const grp = readLatexGroup(src, i);
+          i = grp.next;
+          out += `<span class="math-text">${escapeHtml(grp.content)}</span>`;
+          continue;
+        }
+
+        if (cmd === "mathbf" || cmd === "textbf" || cmd === "boldsymbol") {
+          const grp = readLatexGroup(src, i);
+          i = grp.next;
+          out += `<strong>${parseLatexFragment(grp.content)}</strong>`;
+          continue;
+        }
+
+        if (cmd === "overline" || cmd === "bar") {
+          const grp = readLatexGroup(src, i);
+          i = grp.next;
+          out += `<span class="math-overline">${parseLatexFragment(grp.content)}</span>`;
+          continue;
+        }
+
+        if (cmd === "hat" || cmd === "vec") {
+          const grp = readLatexGroup(src, i);
+          i = grp.next;
+          const accent = cmd === "vec" ? "⃗" : "̂";
+          out += `<span class="math-var">${parseLatexFragment(grp.content)}${accent}</span>`;
+          continue;
+        }
+
+        if (LATEX_SYMBOLS[cmd]) {
+          out += `<span class="math-sym">${LATEX_SYMBOLS[cmd]}</span>`;
+          continue;
+        }
+
+        // Known upright math functions like \sin, \cos, \log, \lim
+        if (/^(sin|cos|tan|csc|sec|cot|arcsin|arccos|arctan|sinh|cosh|tanh|log|ln|lg|exp|lim|max|min|sup|inf|det|gcd|lcm|mod)$/.test(cmd)) {
+          out += `<span class="math-fn">${escapeHtml(cmd)}</span>`;
+          continue;
+        }
+
+        out += escapeHtml(cmd);
+        continue;
+      }
+
+      if (ch === "^" || ch === "_") {
+        const tag = ch === "^" ? "sup" : "sub";
+        const grp = readLatexGroup(src, i + 1);
+        i = grp.next;
+        const inner = grp.content === "\\circ" ? "°" : parseLatexFragment(grp.content);
+        out += `<${tag}>${inner}</${tag}>`;
+        continue;
+      }
+
+      if (ch === "{") {
+        const grp = readLatexGroup(src, i);
+        i = grp.next;
+        out += parseLatexFragment(grp.content);
+        continue;
+      }
+
+      if ("+-=<>/*(),[]|!".includes(ch)) {
+        const mapped = ch === "-" ? "−" : escapeHtml(ch);
+        if ("+-=<>".includes(ch)) {
+          out += `<span class="math-op">${mapped}</span>`;
+        } else {
+          out += mapped;
+        }
+        i += 1;
+        continue;
+      }
+
+      if (/[a-zA-Z]/.test(ch)) {
+        out += `<var class="math-var">${ch}</var>`;
+        i += 1;
+        continue;
+      }
+
+      out += escapeHtml(ch);
+      i += 1;
+    }
+
+    return out;
+  }
+
+  function renderMathBlockHtml(rawLatex) {
+    const trimmed = String(rawLatex || "").trim();
+    const html = parseLatexFragment(trimmed);
+    return (
+      `<div class="math-block" data-latex="${escapeHtml(trimmed)}">` +
+        `<div class="math-block-body">${html}</div>` +
+        `<button type="button" class="copy-math-btn" title="Copy LaTeX">TeX</button>` +
+      `</div>`
+    );
+  }
+
+  function looksLikeMath(inner) {
+    const s = inner.trim();
+    if (!s) return false;
+    // Avoid mistaking currency pairs like "$50 and $60" for math
+    if (/^\d+(?:[.,]\d+)?(?:\s+(?:and|to|or|for|per|each|in|of)\b|$)/i.test(s)) {
+      return false;
+    }
+    return /[=+\-*/^_\\<>]|\\|[a-zA-Z]\s*\(/.test(s) || /^[a-zA-Z](?:\d|['′])?$/.test(s);
+  }
+
+  // Lightweight Offline Code Syntax Highlighter
+  function highlightCode(rawCode, lang) {
+    const escaped = escapeHtml(rawCode);
+    const l = (lang || "").toLowerCase();
+    const tokens = [];
+    const stash = (cls, text) => {
+      const idx = tokens.length;
+      tokens.push(`<span class="tok-${cls}">${text}</span>`);
+      return `\u0000TOK${idx}\u0000`;
+    };
+
+    let work = escaped;
+    // Comments (# or // or /* ... */)
+    work = work.replace(/(\/\*[\s\S]*?\*\/|\/\/[^\n]*|#[^\n]*)/g, (m) => stash("comment", m));
+    // Strings ("...", '...', `...`)
+    work = work.replace(/(&quot;(?:\\.|(?!&quot;)[^\\\n])*&quot;|&#39;(?:\\.|(?!&#39;)[^\\\n])*&#39;|`[^`\n]*`)/g, (m) =>
+      stash("string", m)
+    );
+    // Keywords
+    const kwRe =
+      /\b(def|class|return|import|from|as|if|elif|else|for|while|break|continue|try|except|finally|with|yield|async|await|lambda|pass|raise|in|is|not|and|or|None|True|False|function|const|let|var|export|default|switch|case|new|throw|catch|typeof|SELECT|FROM|WHERE|INSERT|INTO|VALUES|UPDATE|SET|DELETE|CREATE|TABLE|JOIN|ORDER|BY|LIMIT)\b/g;
+    if (l !== "text" && l !== "txt" && l !== "plaintext") {
+      work = work.replace(kwRe, (m) => `<span class="tok-keyword">${m}</span>`);
+      work = work.replace(/\b(\d+(?:\.\d+)?)\b/g, `<span class="tok-number">$1</span>`);
+    }
+
+    return work.replace(/\u0000TOK(\d+)\u0000/g, (_, idx) => tokens[Number(idx)]);
+  }
+
+  // Safe Offline Markdown Renderer (with tables, offline LaTeX math, + syntax highlighting)
   function formatInlineMarkdown(text) {
-    let escaped = escapeHtml(text);
-    const codeTokens = [];
-    escaped = escaped.replace(/`([^`\n]+)`/g, (_, code) => {
-      const idx = codeTokens.length;
-      codeTokens.push(`<code class="inline-code">${code}</code>`);
-      return `\u0000CODE${idx}\u0000`;
+    let raw = String(text || "");
+    const protectedTokens = [];
+    const protect = (html) => {
+      const idx = protectedTokens.length;
+      protectedTokens.push(html);
+      return `\u0000PROT${idx}\u0000`;
+    };
+
+    // 1. Protect inline code first
+    raw = raw.replace(/`([^`\n]+)`/g, (_, code) =>
+      protect(`<code class="inline-code">${escapeHtml(code)}</code>`)
+    );
+
+    // 2. Protect \( ... \) inline math
+    raw = raw.replace(/\\\(([\s\S]*?)\\\)/g, (_, math) =>
+      protect(`<span class="math-inline">${parseLatexFragment(math)}</span>`)
+    );
+
+    // 3. Protect $ ... $ inline math (with currency guard)
+    raw = raw.replace(/(?<!\\)\$(?!\s)([^$\n]+?)(?<!\s)\$/g, (full, math) => {
+      if (!looksLikeMath(math)) return full;
+      return protect(`<span class="math-inline">${parseLatexFragment(math)}</span>`);
     });
 
+    let escaped = escapeHtml(raw);
     escaped = escaped
       .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
       .replace(/__([^_\n]+)__/g, "<strong>$1</strong>")
       .replace(/\*([^*\n]+)\*/g, "<em>$1</em>")
-      .replace(/_([^_\n]+)_/g, "<em>$1</em>");
+      .replace(/(^|[^\w])_([^_\n]+)_([^\w]|$)/g, "$1<em>$2</em>$3");
 
-    return escaped.replace(/\u0000CODE(\d+)\u0000/g, (_, i) => codeTokens[Number(i)]);
+    return escaped.replace(/\u0000PROT(\d+)\u0000/g, (_, i) => protectedTokens[Number(i)]);
   }
 
   function isTableRow(line) {
@@ -361,35 +665,43 @@
   }
 
   function renderMarkdown(markdownText, isStreaming = false) {
-    const source = String(markdownText || "");
-    const fenceRegex = /```([a-zA-Z0-9_-]*)\n?([\s\S]*?)```/g;
-    const parts = [];
-    let lastIndex = 0;
-    let match;
+    let source = String(markdownText || "");
+    const blockTokens = [];
+    const stashBlock = (html) => {
+      const idx = blockTokens.length;
+      blockTokens.push(html);
+      return `\n\n\u0000BLOCK${idx}\u0000\n\n`;
+    };
 
-    while ((match = fenceRegex.exec(source)) !== null) {
-      if (match.index > lastIndex) {
-        parts.push(renderMarkdownBlocks(source.slice(lastIndex, match.index)));
-      }
-      const lang = escapeHtml(match[1] || "code");
-      const codeContent = escapeHtml(match[2].replace(/\n$/, ""));
-      parts.push(
+    // 1. Extract fenced code blocks
+    source = source.replace(/```([a-zA-Z0-9_-]*)\n?([\s\S]*?)```/g, (_, rawLang, rawCode) => {
+      const lang = escapeHtml(rawLang || "code");
+      const cleanCode = rawCode.replace(/\n$/, "");
+      const highlighted = highlightCode(cleanCode, rawLang);
+      return stashBlock(
         `<div class="code-block">` +
           `<div class="code-block-header">` +
             `<span>${lang}</span>` +
             `<button type="button" class="copy-code-btn">Copy</button>` +
           `</div>` +
-          `<pre><code>${codeContent}</code></pre>` +
+          `<pre><code>${highlighted}</code></pre>` +
         `</div>`
       );
-      lastIndex = fenceRegex.lastIndex;
-    }
+    });
 
-    if (lastIndex < source.length) {
-      parts.push(renderMarkdownBlocks(source.slice(lastIndex)));
-    }
+    // 2. Extract display math blocks: $$...$$ and \[...\]
+    source = source.replace(/\$\$([\s\S]*?)\$\$/g, (_, math) => stashBlock(renderMathBlockHtml(math)));
+    source = source.replace(/\\\[([\s\S]*?)\\\]/g, (_, math) => stashBlock(renderMathBlockHtml(math)));
 
-    let output = parts.join("") || `<p>${escapeHtml(source)}</p>`;
+    const rendered = renderMarkdownBlocks(source);
+    let output = rendered.replace(/<p>\u0000BLOCK(\d+)\u0000<\/p>|\u0000BLOCK(\d+)\u0000/g, (_, a, b) => {
+      const idx = Number(a !== undefined ? a : b);
+      return blockTokens[idx] || "";
+    });
+
+    if (!output) {
+      output = `<p>${escapeHtml(String(markdownText || ""))}</p>`;
+    }
     if (isStreaming) {
       output += `<span class="stream-cursor" aria-hidden="true"></span>`;
     }
@@ -733,6 +1045,7 @@
       <p>Privacy-focused local AI assistant powered by OpenSet-LLM, SQLite history, offline PDF Q&amp;A, Whisper STT, and Piper TTS.</p>
       <div class="capability-pills">
         <span class="capability-pill">Live SSE Streaming</span>
+        <span class="capability-pill">Offline Math &amp; LaTeX</span>
         <span class="capability-pill">Local PDF Q&amp;A</span>
         <span class="capability-pill">Offline Voice In/Out</span>
         <span class="capability-pill">Performance Telemetry</span>
@@ -792,6 +1105,25 @@
     return wrap;
   }
 
+  function createCalculationsBlock(calculations) {
+    const wrap = document.createElement("div");
+    wrap.className = "calc-verified-row";
+    calculations.forEach((calc) => {
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "calc-verified-chip";
+      chip.title = "Exact value verified offline via Python AST calculator (click to copy)";
+      chip.innerHTML = `<span class="calc-check">✓</span><span>${escapeHtml(calc.expression)} = <strong>${escapeHtml(calc.result)}</strong></span>`;
+      chip.addEventListener("click", () => {
+        navigator.clipboard?.writeText(String(calc.result)).catch(() => {});
+        chip.classList.add("copied");
+        setTimeout(() => chip.classList.remove("copied"), 1000);
+      });
+      wrap.appendChild(chip);
+    });
+    return wrap;
+  }
+
   function createMessageRow(msg, isLastAssistant = false) {
     const row = document.createElement("div");
     row.className = `message-row ${msg.role}`;
@@ -813,6 +1145,16 @@
     }
 
     bubbleWrap.appendChild(bubble);
+
+    const calcs =
+      Array.isArray(msg.calculations) && msg.calculations.length > 0
+        ? msg.calculations
+        : msg.metrics && Array.isArray(msg.metrics.calculations) && msg.metrics.calculations.length > 0
+          ? msg.metrics.calculations
+          : [];
+    if (msg.role === "assistant" && calcs.length > 0) {
+      bubbleWrap.appendChild(createCalculationsBlock(calcs));
+    }
 
     if (msg.role === "assistant" && Array.isArray(msg.sources) && msg.sources.length > 0) {
       bubbleWrap.appendChild(createSourcesBlock(msg.sources));
@@ -841,6 +1183,21 @@
     copyBtn.textContent = "Copy";
     copyBtn.addEventListener("click", () => copyText(msg.content, copyBtn));
     meta.appendChild(copyBtn);
+
+    if (msg.role === "user" && !isGenerating) {
+      const reuseBtn = document.createElement("button");
+      reuseBtn.type = "button";
+      reuseBtn.className = "msg-action-btn";
+      reuseBtn.textContent = "Edit";
+      reuseBtn.title = "Load prompt into composer";
+      reuseBtn.addEventListener("click", () => {
+        messageInput.value = msg.content;
+        resizeComposer();
+        updateSendButtonState();
+        messageInput.focus();
+      });
+      meta.appendChild(reuseBtn);
+    }
 
     if (msg.role === "assistant" && !msg.streaming) {
       const speakBtn = document.createElement("button");
@@ -1035,7 +1392,7 @@
 
   function exportActiveChat() {
     if (!activeChat) return;
-    window.location.href = `/api/conversations/${encodeURIComponent(activeChat.id)}/export?format=markdown`;
+    window.location.href = `/api/conversations/${encodeURIComponent(activeChat.id)}/export?format=pdf`;
   }
 
   // Streaming & Completion
@@ -1150,6 +1507,7 @@
           temperature: settings.temperature,
           max_tokens: settings.maxTokens,
           use_documents: useDocsCheckbox.checked,
+          use_calculator: true,
         }),
         signal: controller.signal,
       });
@@ -1195,6 +1553,7 @@
 
           if (eventType === "meta") {
             streamingMsg.sources = parsed.sources || [];
+            streamingMsg.calculations = parsed.calculations || [];
           } else if (eventType === "delta") {
             streamingMsg.content += parsed.content || "";
             scheduleBubbleUpdate();
@@ -1218,6 +1577,7 @@
       if (donePayload) {
         streamingMsg.content = donePayload.reply || streamingMsg.content;
         streamingMsg.sources = donePayload.sources || streamingMsg.sources;
+        streamingMsg.calculations = donePayload.calculations || streamingMsg.calculations;
         streamingMsg.metrics = donePayload.metrics || null;
       }
       streamingMsg.streaming = false;
@@ -1243,10 +1603,6 @@
       renderMessages();
       checkHealth();
     } finally {
-      if (renderTimer) {
-        clearTimeout(renderTimer);
-        renderTimer = null;
-      }
       activeAbortController = null;
       setGenerating(false);
     }
@@ -1273,6 +1629,7 @@
           temperature: settings.temperature,
           max_tokens: settings.maxTokens,
           use_documents: useDocsCheckbox.checked,
+          use_calculator: true,
         }),
         signal: controller.signal,
       });
@@ -1298,10 +1655,6 @@
       showError(err instanceof Error ? err.message : "Completion failed.", true);
       renderMessages();
     } finally {
-      if (renderTimer) {
-        clearTimeout(renderTimer);
-        renderTimer = null;
-      }
       activeAbortController = null;
       setGenerating(false);
     }
@@ -1490,6 +1843,54 @@
     voiceTimer.textContent = `${mm}:${ss}`;
   }
 
+  function applyTranscribedTextToBox(spokenText) {
+    const clean = (spokenText || "").trim();
+    if (!clean) return;
+    messageInput.value = voiceBaseText ? `${voiceBaseText} ${clean}` : clean;
+    resizeComposer();
+    updateSendButtonState();
+    messageInput.scrollTop = messageInput.scrollHeight;
+  }
+
+  async function runLiveTranscriptionPass() {
+    if (
+      liveTranscribeBusy ||
+      cancelRecordingFlag ||
+      !mediaRecorder ||
+      mediaRecorder.state !== "recording" ||
+      recordedChunks.length === 0 ||
+      recordedChunks.length === lastLiveChunkCount
+    ) {
+      return;
+    }
+
+    const chunkCountAtStart = recordedChunks.length;
+    const blob = new Blob(recordedChunks, { type: mediaRecorder.mimeType || "audio/webm" });
+    if (blob.size < 1200) return;
+
+    liveTranscribeBusy = true;
+    const form = new FormData();
+    form.append("audio", blob, "live_recording.webm");
+
+    liveTranscribePromise = (async () => {
+      try {
+        const res = await apiJson("/api/voice/transcribe", { method: "POST", body: form });
+        if (!cancelRecordingFlag && mediaRecorder && mediaRecorder.state === "recording") {
+          lastLiveChunkCount = chunkCountAtStart;
+          if (res.text) {
+            applyTranscribedTextToBox(res.text);
+          }
+        }
+      } catch {
+        // Ignore transient interim pass errors; final pass on stop will retry
+      } finally {
+        liveTranscribeBusy = false;
+      }
+    })();
+
+    await liveTranscribePromise;
+  }
+
   async function startVoiceRecording() {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       showError("Microphone recording is not supported in this browser context.");
@@ -1504,6 +1905,11 @@
 
     cancelRecordingFlag = false;
     recordedChunks = [];
+    lastLiveChunkCount = 0;
+    liveTranscribeBusy = false;
+    liveTranscribePromise = null;
+    voiceBaseText = messageInput.value.trim();
+
     const mimeCandidates = ["audio/webm;codecs=opus", "audio/webm", "audio/ogg;codecs=opus"];
     const chosenMime = mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m));
     mediaRecorder = chosenMime
@@ -1517,16 +1923,31 @@
     mediaRecorder.onstop = async () => {
       clearInterval(recordingTimerId);
       recordingTimerId = null;
+      if (liveTranscribeTimer) {
+        clearInterval(liveTranscribeTimer);
+        liveTranscribeTimer = null;
+      }
       recordingStream.getTracks().forEach((t) => t.stop());
       recordingStream = null;
       micBtn.classList.remove("recording");
 
+      if (liveTranscribePromise) {
+        try {
+          await liveTranscribePromise;
+        } catch {
+          // Ignore
+        }
+      }
+
       if (cancelRecordingFlag || recordedChunks.length === 0) {
+        messageInput.value = voiceBaseText;
+        resizeComposer();
+        updateSendButtonState();
         voiceBanner.classList.add("hidden");
         return;
       }
 
-      voiceBannerText.textContent = "Transcribing locally with Whisper...";
+      voiceBannerText.textContent = "Finalizing transcript with Whisper...";
       const blob = new Blob(recordedChunks, { type: mediaRecorder.mimeType || "audio/webm" });
       const form = new FormData();
       form.append("audio", blob, "recording.webm");
@@ -1535,16 +1956,13 @@
         const res = await apiJson("/api/voice/transcribe", { method: "POST", body: form });
         voiceBanner.classList.add("hidden");
         if (res.text) {
-          const prefix = messageInput.value.trim() ? `${messageInput.value.trim()} ` : "";
-          messageInput.value = prefix + res.text;
-          resizeComposer();
-          updateSendButtonState();
+          applyTranscribedTextToBox(res.text);
           if (settings.voiceAutoSend && !isGenerating) {
             sendMessage();
           } else {
             messageInput.focus();
           }
-        } else {
+        } else if (!messageInput.value.trim()) {
           showError("No speech detected in the recording.");
         }
       } catch (err) {
@@ -1555,10 +1973,11 @@
 
     mediaRecorder.start(250);
     micBtn.classList.add("recording");
-    voiceBannerText.textContent = "Recording locally... click Mic again to transcribe";
+    voiceBannerText.textContent = "Listening... text appears as you speak (click Mic to finish)";
     recordingStartedAt = Date.now();
     updateRecordingTimer();
     recordingTimerId = setInterval(updateRecordingTimer, 500);
+    liveTranscribeTimer = setInterval(runLiveTranscriptionPass, 1200);
     voiceBanner.classList.remove("hidden");
   }
 
@@ -1892,6 +2311,12 @@
     if (copyCodeBtn) {
       const codeEl = copyCodeBtn.closest(".code-block")?.querySelector("pre code");
       if (codeEl) copyText(codeEl.textContent || "", copyCodeBtn);
+      return;
+    }
+    const copyMathBtn = e.target.closest(".copy-math-btn");
+    if (copyMathBtn) {
+      const latex = copyMathBtn.closest(".math-block")?.dataset?.latex;
+      if (latex) copyText(latex, copyMathBtn);
     }
   });
 
@@ -2011,6 +2436,10 @@
       if (!settingsModal.classList.contains("hidden")) closeSettingsModal();
       if (!renameModal.classList.contains("hidden")) closeRenameModal();
       if (!confirmModal.classList.contains("hidden")) closeConfirmModal();
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      createNewChat();
     }
   });
 

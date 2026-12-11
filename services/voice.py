@@ -22,9 +22,28 @@ from piper_tts.config import SynthesisConfig
 
 
 def clean_text_for_speech(text: str) -> str:
-    """Strip Markdown syntax so local TTS speaks clean natural prose."""
+    """Strip Markdown and LaTeX syntax so local TTS speaks clean natural prose."""
     cleaned = str(text or "")
     cleaned = re.sub(r"```[\s\S]*?```", " Code block omitted. ", cleaned)
+    # Normalize common LaTeX math before stripping delimiters
+    cleaned = re.sub(r"\\frac\{([^{}]+)\}\{([^{}]+)\}", r"\1 over \2", cleaned)
+    cleaned = re.sub(r"\\sqrt\{([^{}]+)\}", r"square root of \1", cleaned)
+    cleaned = (
+        cleaned.replace("\\times", " times ")
+        .replace("\\cdot", " times ")
+        .replace("\\div", " divided by ")
+        .replace("\\pm", " plus or minus ")
+        .replace("\\approx", " approximately ")
+        .replace("\\neq", " not equal to ")
+        .replace("\\leq", " less than or equal to ")
+        .replace("\\geq", " greater than or equal to ")
+        .replace("\\pi", " pi ")
+        .replace("\\infty", " infinity ")
+    )
+    cleaned = re.sub(r"\$\$([\s\S]*?)\$\$", r" \1 ", cleaned)
+    cleaned = re.sub(r"(?<!\d)\$([^$\n]+?)\$", r" \1 ", cleaned)
+    cleaned = re.sub(r"\\[\[\]()]", " ", cleaned)
+    cleaned = re.sub(r"\\(?:text|mathrm|mathbf)\{([^{}]+)\}", r"\1", cleaned)
     cleaned = re.sub(r"`([^`]+)`", r"\1", cleaned)
     cleaned = re.sub(r"!\[([^\]]*)\]\([^)]+\)", r"\1", cleaned)
     cleaned = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", cleaned)

@@ -10,6 +10,11 @@ import requests
 from flask import Flask, Response, jsonify, render_template, request, stream_with_context
 from flask_cors import CORS
 
+from services.math_tool import (
+    build_math_user_context,
+    extract_and_evaluate_prompt,
+)
+from services.pdf_export import generate_conversation_pdf
 from services.pdf_qa import (
     build_rag_user_context,
     chunk_pages,
@@ -225,6 +230,33 @@ def _retrieve_document_context(
     return augmented, compact_sources
 
 
+def _augment_with_math_tool(
+    messages: list[dict[str, str]],
+    use_calculator: bool = True,
+) -> tuple[list[dict[str, str]], list[dict[str, Any]]]:
+    """Evaluate deterministic math in the latest user turn so local models give exact answers."""
+    if not use_calculator:
+        return messages, []
+
+    last_user_idx = -1
+    last_user = ""
+    for idx in range(len(messages) - 1, -1, -1):
+        if messages[idx]["role"] == "user":
+            last_user_idx = idx
+            last_user = messages[idx]["content"]
+            break
+    if last_user_idx == -1 or not last_user:
+        return messages, []
+
+    calculations = extract_and_evaluate_prompt(last_user)
+    if not calculations:
+        return messages, []
+
+    augmented = [dict(m) for m in messages]
+    augmented[last_user_idx]["content"] = build_math_user_context(calculations, last_user)
+    return augmented, calculations
+
+
 def _compute_metrics(
     started_at: float,
     first_token_at: float | None,
@@ -328,6 +360,7 @@ def chat():
     conversation_id = payload.get("conversation_id")
     persist = bool(payload.get("persist", False))
     use_documents = bool(payload.get("use_documents", True))
+    use_calculator = bool(payload.get("use_calculator", True))
     temperature = _clamp_float(payload.get("temperature"), 0.7, 0.0, 2.0)
     max_tokens = _clamp_int(payload.get("max_tokens"), 1024, 1, 4096)
 
@@ -347,6 +380,11 @@ def chat():
     augmented_messages, sources = _retrieve_document_context(
         messages, conversation_id, use_documents
     )
+    calculations: list[dict[str, Any]] = []
+    if not sources:
+        augmented_messages, calculations = _augment_with_math_tool(
+            augmented_messages, use_calculator=use_calculator
+        )
 
     upstream_payload = {
         "model": LLM_MODEL,
@@ -484,6 +522,8 @@ def chat():
         )
 
     metrics = _compute_metrics(t0, None, data.get("usage"), data.get("timings"), reply)
+    if calculations:
+        metrics["calculations"] = calculations
     model_used = data.get("model", LLM_MODEL)
     if persist and conversation_id:
         storage.add_message(
@@ -514,6 +554,7 @@ def chat():
             "usage": data.get("usage"),
             "finish_reason": choices[0].get("finish_reason"),
             "sources": sources,
+            "calculations": calculations,
             "metrics": metrics,
         }
     )
@@ -529,6 +570,7 @@ def chat_stream():
     conversation_id = payload.get("conversation_id")
     persist = bool(payload.get("persist", bool(conversation_id)))
     use_documents = bool(payload.get("use_documents", True))
+    use_calculator = bool(payload.get("use_calculator", True))
     temperature = _clamp_float(payload.get("temperature"), 0.7, 0.0, 2.0)
     max_tokens = _clamp_int(payload.get("max_tokens"), 1024, 1, 4096)
 
@@ -560,6 +602,11 @@ def chat_stream():
     augmented_messages, sources = _retrieve_document_context(
         messages, conversation_id, use_documents
     )
+    calculations: list[dict[str, Any]] = []
+    if not sources:
+        augmented_messages, calculations = _augment_with_math_tool(
+            augmented_messages, use_calculator=use_calculator
+        )
 
     upstream_payload = {
         "model": LLM_MODEL,
@@ -585,6 +632,7 @@ def chat_stream():
             {
                 "conversation_id": conversation_id,
                 "sources": sources,
+                "calculations": calculations,
             },
         )
 
@@ -660,6 +708,8 @@ def chat_stream():
                 return
 
             metrics = _compute_metrics(t0, first_token_at, usage, timings, full_reply)
+            if calculations:
+                metrics["calculations"] = calculations
             saved_msg = None
             if persist and conversation_id:
                 saved_msg = storage.add_message(
@@ -700,6 +750,7 @@ def chat_stream():
                     "model": model_used,
                     "finish_reason": finish_reason,
                     "sources": sources,
+                    "calculations": calculations,
                     "metrics": metrics,
                 },
             )
@@ -854,8 +905,8 @@ def export_conversation(conv_id: str):
     if not conv:
         return jsonify({"error": "Conversation not found."}), 404
 
-    fmt = request.args.get("format", "markdown").lower()
-    safe_name = "".join(c if c.isalnum() or c in "-_" else "_" for c in (conv["title"] or "chat"))[:48]
+    fmt = request.args.get("format", "pdf").lower()
+    safe_name = "".join(c if c.isalnum() or c in "-_" else "_" for c in (conv["title"] or "chat"))[:48] or "chat"
 
     if fmt == "json":
         return Response(
@@ -864,17 +915,28 @@ def export_conversation(conv_id: str):
             headers={"Content-Disposition": f'attachment; filename="{safe_name}.json"'},
         )
 
-    lines = [f"# {conv['title']}", f"_Exported locally on {conv['updatedAt']}_", ""]
-    for msg in conv.get("messages", []):
-        role_label = "You" if msg["role"] == "user" else "Assistant"
-        lines.append(f"## {role_label}")
-        lines.append(msg["content"])
-        lines.append("")
-    md_text = "\n".join(lines)
+    if fmt == "markdown" or fmt == "md":
+        lines = [f"# {conv['title']}", f"_Exported locally on {conv['updatedAt']}_", ""]
+        for msg in conv.get("messages", []):
+            role_label = "You" if msg["role"] == "user" else "Assistant"
+            lines.append(f"## {role_label}")
+            lines.append(msg["content"])
+            lines.append("")
+        md_text = "\n".join(lines)
+        return Response(
+            md_text,
+            mimetype="text/markdown; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{safe_name}.md"'},
+        )
+
+    pdf_bytes = generate_conversation_pdf(conv)
     return Response(
-        md_text,
-        mimetype="text/markdown; charset=utf-8",
-        headers={"Content-Disposition": f'attachment; filename="{safe_name}.md"'},
+        pdf_bytes,
+        mimetype="application/pdf",
+        headers={
+            "Content-Disposition": f'attachment; filename="{safe_name}.pdf"',
+            "Content-Length": str(len(pdf_bytes)),
+        },
     )
 
 
