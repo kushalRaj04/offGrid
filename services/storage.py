@@ -73,6 +73,12 @@ class LocalStorage:
                     page_count INTEGER NOT NULL,
                     chunk_count INTEGER NOT NULL,
                     char_count INTEGER NOT NULL,
+                    ocr_pages INTEGER NOT NULL DEFAULT 0,
+                    text_pages INTEGER NOT NULL DEFAULT 0,
+                    extraction_method TEXT NOT NULL DEFAULT 'pypdf',
+                    status TEXT NOT NULL DEFAULT 'ready',
+                    error TEXT,
+                    file_hash TEXT,
                     created_at TEXT NOT NULL,
                     FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
                 );
@@ -85,6 +91,8 @@ class LocalStorage:
                     chunk_index INTEGER NOT NULL,
                     content TEXT NOT NULL,
                     token_count INTEGER NOT NULL,
+                    source_type TEXT NOT NULL DEFAULT 'text',
+                    content_hash TEXT,
                     FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE
                 );
 
@@ -92,6 +100,28 @@ class LocalStorage:
                     ON document_chunks(conversation_id);
                 CREATE INDEX IF NOT EXISTS idx_chunks_doc
                     ON document_chunks(document_id);
+
+                CREATE TABLE IF NOT EXISTS chunk_embeddings (
+                    chunk_id INTEGER PRIMARY KEY,
+                    content_hash TEXT NOT NULL,
+                    embedding_dim INTEGER NOT NULL,
+                    model_name TEXT NOT NULL,
+                    embedding_blob BLOB NOT NULL,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (chunk_id) REFERENCES document_chunks(id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_chunk_emb_hash
+                    ON chunk_embeddings(content_hash);
+
+                CREATE TABLE IF NOT EXISTS conversation_memories (
+                    conversation_id TEXT PRIMARY KEY,
+                    summary_text TEXT NOT NULL,
+                    covered_message_count INTEGER NOT NULL DEFAULT 0,
+                    last_message_id TEXT,
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+                );
 
                 CREATE TABLE IF NOT EXISTS telemetry_runs (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -119,6 +149,21 @@ class LocalStorage:
                 );
                 """
             )
+            # Additive column migrations for existing databases (never overwrite existing data)
+            self._ensure_column(conn, "documents", "ocr_pages", "INTEGER NOT NULL DEFAULT 0")
+            self._ensure_column(conn, "documents", "text_pages", "INTEGER NOT NULL DEFAULT 0")
+            self._ensure_column(conn, "documents", "extraction_method", "TEXT NOT NULL DEFAULT 'pypdf'")
+            self._ensure_column(conn, "documents", "status", "TEXT NOT NULL DEFAULT 'ready'")
+            self._ensure_column(conn, "documents", "error", "TEXT")
+            self._ensure_column(conn, "documents", "file_hash", "TEXT")
+            self._ensure_column(conn, "document_chunks", "source_type", "TEXT NOT NULL DEFAULT 'text'")
+            self._ensure_column(conn, "document_chunks", "content_hash", "TEXT")
+
+    @staticmethod
+    def _ensure_column(conn: sqlite3.Connection, table: str, column: str, definition: str) -> None:
+        cols = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        if column not in cols:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
     # ---- Conversations ----
 
@@ -267,6 +312,7 @@ class LocalStorage:
     def clear_conversation_messages(self, conv_id: str) -> bool:
         with self._connect() as conn:
             cur = conn.execute("DELETE FROM messages WHERE conversation_id = ?", (conv_id,))
+            conn.execute("DELETE FROM conversation_memories WHERE conversation_id = ?", (conv_id,))
             conn.execute(
                 "UPDATE conversations SET title = 'New Chat', updated_at = ? WHERE id = ?",
                 (utc_now_iso(), conv_id),
@@ -371,6 +417,90 @@ class LocalStorage:
 
     # ---- Documents & Chunks ----
 
+    def create_document_placeholder(
+        self,
+        doc_id: str,
+        conversation_id: str | None,
+        filename: str,
+        file_size: int,
+        file_hash: str | None = None,
+        status: str = "processing",
+    ) -> dict[str, Any]:
+        now = utc_now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO documents (
+                    id, conversation_id, filename, file_size, page_count, chunk_count,
+                    char_count, ocr_pages, text_pages, extraction_method, status, error, file_hash, created_at
+                )
+                VALUES (?, ?, ?, ?, 0, 0, 0, 0, 0, 'pending', ?, NULL, ?, ?)
+                """,
+                (doc_id, conversation_id, filename, file_size, status, file_hash, now),
+            )
+        return self.get_document(doc_id)  # type: ignore[return-value]
+
+    def complete_document_indexing(
+        self,
+        doc_id: str,
+        conversation_id: str | None,
+        page_count: int,
+        chunks: list[dict[str, Any]],
+        char_count: int,
+        ocr_pages: int = 0,
+        text_pages: int = 0,
+        extraction_method: str = "pypdf",
+    ) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            existing = conn.execute("SELECT id FROM documents WHERE id = ?", (doc_id,)).fetchone()
+            if not existing:
+                return None
+            conn.execute("DELETE FROM document_chunks WHERE document_id = ?", (doc_id,))
+            conn.execute(
+                """
+                UPDATE documents
+                SET page_count = ?, chunk_count = ?, char_count = ?,
+                    ocr_pages = ?, text_pages = ?, extraction_method = ?,
+                    status = 'ready', error = NULL
+                WHERE id = ?
+                """,
+                (page_count, len(chunks), char_count, ocr_pages, text_pages, extraction_method, doc_id),
+            )
+            inserted_ids: list[int] = []
+            for ch in chunks:
+                cur = conn.execute(
+                    """
+                    INSERT INTO document_chunks (
+                        document_id, conversation_id, page_number, chunk_index,
+                        content, token_count, source_type, content_hash
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        doc_id,
+                        conversation_id,
+                        int(ch["page_number"]),
+                        int(ch["chunk_index"]),
+                        ch["content"],
+                        int(ch["token_count"]),
+                        ch.get("source_type", "text"),
+                        ch.get("content_hash"),
+                    ),
+                )
+                if cur.lastrowid is not None:
+                    inserted_ids.append(int(cur.lastrowid))
+        doc = self.get_document(doc_id)
+        if doc is not None:
+            doc["inserted_chunk_ids"] = inserted_ids
+        return doc
+
+    def fail_document_indexing(self, doc_id: str, error_message: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE documents SET status = 'error', error = ? WHERE id = ?",
+                (error_message[:500], doc_id),
+            )
+
     def save_document(
         self,
         doc_id: str,
@@ -380,22 +510,46 @@ class LocalStorage:
         page_count: int,
         chunks: list[dict[str, Any]],
         char_count: int,
+        ocr_pages: int = 0,
+        text_pages: int = 0,
+        extraction_method: str = "pypdf",
+        file_hash: str | None = None,
     ) -> dict[str, Any]:
         now = utc_now_iso()
         with self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO documents (id, conversation_id, filename, file_size, page_count, chunk_count, char_count, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO documents (
+                    id, conversation_id, filename, file_size, page_count, chunk_count,
+                    char_count, ocr_pages, text_pages, extraction_method, status, error, file_hash, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ready', NULL, ?, ?)
                 """,
-                (doc_id, conversation_id, filename, file_size, page_count, len(chunks), char_count, now),
+                (
+                    doc_id,
+                    conversation_id,
+                    filename,
+                    file_size,
+                    page_count,
+                    len(chunks),
+                    char_count,
+                    ocr_pages,
+                    text_pages,
+                    extraction_method,
+                    file_hash,
+                    now,
+                ),
             )
-            conn.executemany(
-                """
-                INSERT INTO document_chunks (document_id, conversation_id, page_number, chunk_index, content, token_count)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                [
+            inserted_ids: list[int] = []
+            for ch in chunks:
+                cur = conn.execute(
+                    """
+                    INSERT INTO document_chunks (
+                        document_id, conversation_id, page_number, chunk_index,
+                        content, token_count, source_type, content_hash
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
                     (
                         doc_id,
                         conversation_id,
@@ -403,10 +557,12 @@ class LocalStorage:
                         int(ch["chunk_index"]),
                         ch["content"],
                         int(ch["token_count"]),
-                    )
-                    for ch in chunks
-                ],
-            )
+                        ch.get("source_type", "text"),
+                        ch.get("content_hash"),
+                    ),
+                )
+                if cur.lastrowid is not None:
+                    inserted_ids.append(int(cur.lastrowid))
         return {
             "id": doc_id,
             "conversation_id": conversation_id,
@@ -415,37 +571,78 @@ class LocalStorage:
             "page_count": page_count,
             "chunk_count": len(chunks),
             "char_count": char_count,
+            "ocr_pages": ocr_pages,
+            "text_pages": text_pages,
+            "extraction_method": extraction_method,
+            "status": "ready",
+            "error": None,
+            "file_hash": file_hash,
             "created_at": now,
+            "inserted_chunk_ids": inserted_ids,
         }
 
-    def list_documents(self, conversation_id: str | None = None) -> list[dict[str, Any]]:
+    def get_document(self, doc_id: str) -> dict[str, Any] | None:
         with self._connect() as conn:
-            if conversation_id:
-                rows = conn.execute(
-                    "SELECT * FROM documents WHERE conversation_id = ? ORDER BY created_at DESC",
-                    (conversation_id,),
-                ).fetchall()
-            else:
+            row = conn.execute("SELECT * FROM documents WHERE id = ?", (doc_id,)).fetchone()
+        return dict(row) if row else None
+
+    def list_documents(
+        self, conversation_id: str | None = None, include_all: bool = False
+    ) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            if include_all or not conversation_id:
                 rows = conn.execute(
                     "SELECT * FROM documents ORDER BY created_at DESC"
                 ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM documents WHERE conversation_id = ? OR conversation_id IS NULL ORDER BY created_at DESC",
+                    (conversation_id,),
+                ).fetchall()
         return [dict(r) for r in rows]
+
+    def get_document_chunk_ids(self, doc_id: str) -> list[int]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id FROM document_chunks WHERE document_id = ? ORDER BY id ASC",
+                (doc_id,),
+            ).fetchall()
+        return [int(r["id"]) for r in rows]
 
     def delete_document(self, doc_id: str) -> bool:
         with self._connect() as conn:
             cur = conn.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
             return cur.rowcount > 0
 
-    def get_chunks_for_search(self, conversation_id: str | None = None) -> list[dict[str, Any]]:
+    def get_chunks_for_search(
+        self,
+        conversation_id: str | None = None,
+        document_ids: list[str] | None = None,
+    ) -> list[dict[str, Any]]:
         with self._connect() as conn:
-            if conversation_id:
+            if document_ids:
+                placeholders = ",".join("?" for _ in document_ids)
+                rows = conn.execute(
+                    f"""
+                    SELECT dc.id, dc.document_id, dc.conversation_id, dc.page_number,
+                           dc.chunk_index, dc.content, dc.token_count, dc.source_type,
+                           dc.content_hash, d.filename
+                    FROM document_chunks dc
+                    JOIN documents d ON d.id = dc.document_id
+                    WHERE dc.document_id IN ({placeholders}) AND d.status = 'ready'
+                    ORDER BY dc.page_number ASC, dc.chunk_index ASC
+                    """,
+                    list(document_ids),
+                ).fetchall()
+            elif conversation_id:
                 rows = conn.execute(
                     """
                     SELECT dc.id, dc.document_id, dc.conversation_id, dc.page_number,
-                           dc.chunk_index, dc.content, dc.token_count, d.filename
+                           dc.chunk_index, dc.content, dc.token_count, dc.source_type,
+                           dc.content_hash, d.filename
                     FROM document_chunks dc
                     JOIN documents d ON d.id = dc.document_id
-                    WHERE dc.conversation_id = ? OR dc.conversation_id IS NULL
+                    WHERE (dc.conversation_id = ? OR dc.conversation_id IS NULL) AND d.status = 'ready'
                     ORDER BY dc.id ASC
                     """,
                     (conversation_id,),
@@ -454,11 +651,167 @@ class LocalStorage:
                 rows = conn.execute(
                     """
                     SELECT dc.id, dc.document_id, dc.conversation_id, dc.page_number,
-                           dc.chunk_index, dc.content, dc.token_count, d.filename
+                           dc.chunk_index, dc.content, dc.token_count, dc.source_type,
+                           dc.content_hash, d.filename
                     FROM document_chunks dc
                     JOIN documents d ON d.id = dc.document_id
+                    WHERE d.status = 'ready'
                     ORDER BY dc.id ASC
                     """
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_chunks_by_ids(self, chunk_ids: list[int]) -> list[dict[str, Any]]:
+        if not chunk_ids:
+            return []
+        placeholders = ",".join("?" for _ in chunk_ids)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT dc.id, dc.document_id, dc.conversation_id, dc.page_number,
+                       dc.chunk_index, dc.content, dc.token_count, dc.source_type,
+                       dc.content_hash, d.filename
+                FROM document_chunks dc
+                JOIN documents d ON d.id = dc.document_id
+                WHERE dc.id IN ({placeholders}) AND d.status = 'ready'
+                """,
+                [int(cid) for cid in chunk_ids],
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    # ---- Vector Embedding Cache ----
+
+    def get_cached_embeddings_by_hashes(
+        self, content_hashes: list[str], model_name: str
+    ) -> dict[str, bytes]:
+        clean = [h for h in set(content_hashes) if h]
+        if not clean:
+            return {}
+        placeholders = ",".join("?" for _ in clean)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT content_hash, embedding_blob
+                FROM chunk_embeddings
+                WHERE model_name = ? AND content_hash IN ({placeholders})
+                GROUP BY content_hash
+                """,
+                [model_name, *clean],
+            ).fetchall()
+        return {str(r["content_hash"]): bytes(r["embedding_blob"]) for r in rows}
+
+    def save_chunk_embeddings(
+        self,
+        entries: list[tuple[int, str, int, str, bytes]],
+    ) -> None:
+        if not entries:
+            return
+        now = utc_now_iso()
+        with self._connect() as conn:
+            conn.executemany(
+                """
+                INSERT OR REPLACE INTO chunk_embeddings (
+                    chunk_id, content_hash, embedding_dim, model_name, embedding_blob, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                [(cid, chash, dim, mname, blob, now) for cid, chash, dim, mname, blob in entries],
+            )
+
+    def get_all_chunk_embeddings(self, model_name: str | None = None) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            if model_name:
+                rows = conn.execute(
+                    """
+                    SELECT ce.chunk_id, ce.embedding_dim, ce.model_name, ce.embedding_blob
+                    FROM chunk_embeddings ce
+                    JOIN document_chunks dc ON dc.id = ce.chunk_id
+                    JOIN documents d ON d.id = dc.document_id
+                    WHERE ce.model_name = ? AND d.status = 'ready'
+                    ORDER BY ce.chunk_id ASC
+                    """,
+                    (model_name,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT ce.chunk_id, ce.embedding_dim, ce.model_name, ce.embedding_blob
+                    FROM chunk_embeddings ce
+                    JOIN document_chunks dc ON dc.id = ce.chunk_id
+                    JOIN documents d ON d.id = dc.document_id
+                    WHERE d.status = 'ready'
+                    ORDER BY ce.chunk_id ASC
+                    """
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    # ---- Conversation Memory ----
+
+    def get_conversation_memory(self, conv_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM conversation_memories WHERE conversation_id = ?",
+                (conv_id,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def upsert_conversation_memory(
+        self,
+        conv_id: str,
+        summary_text: str,
+        covered_message_count: int,
+        last_message_id: str | None = None,
+    ) -> dict[str, Any]:
+        now = utc_now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO conversation_memories (
+                    conversation_id, summary_text, covered_message_count, last_message_id, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(conversation_id) DO UPDATE SET
+                    summary_text = excluded.summary_text,
+                    covered_message_count = excluded.covered_message_count,
+                    last_message_id = excluded.last_message_id,
+                    updated_at = excluded.updated_at
+                """,
+                (conv_id, summary_text, covered_message_count, last_message_id, now),
+            )
+        return self.get_conversation_memory(conv_id)  # type: ignore[return-value]
+
+    def clear_conversation_memory(self, conv_id: str) -> bool:
+        with self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM conversation_memories WHERE conversation_id = ?",
+                (conv_id,),
+            )
+            return cur.rowcount > 0
+
+    def list_memories(self, exclude_conv_id: str | None = None, limit: int = 15) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            if exclude_conv_id:
+                rows = conn.execute(
+                    """
+                    SELECT cm.*, c.title
+                    FROM conversation_memories cm
+                    JOIN conversations c ON c.id = cm.conversation_id
+                    WHERE cm.conversation_id != ?
+                    ORDER BY cm.updated_at DESC
+                    LIMIT ?
+                    """,
+                    (exclude_conv_id, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT cm.*, c.title
+                    FROM conversation_memories cm
+                    JOIN conversations c ON c.id = cm.conversation_id
+                    ORDER BY cm.updated_at DESC
+                    LIMIT ?
+                    """,
+                    (limit,),
                 ).fetchall()
         return [dict(r) for r in rows]
 

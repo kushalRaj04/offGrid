@@ -1,7 +1,12 @@
+import hashlib
 import json
+import logging
 import os
+import queue
+import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -14,16 +19,33 @@ from services.math_tool import (
     build_math_user_context,
     extract_and_evaluate_prompt,
 )
+from services.memory import ConversationMemoryManager
+from services.ocr import (
+    SUPPORTED_IMAGE_EXTENSIONS,
+    extract_image_with_ocr,
+    extract_pdf_with_ocr,
+    get_ocr_status,
+)
 from services.pdf_export import generate_conversation_pdf
 from services.pdf_qa import (
     build_rag_user_context,
     chunk_pages,
     extract_pdf_pages,
+    hybrid_rank_chunks,
     rank_chunks,
+    tokenize,
 )
 from services.storage import LocalStorage
+from services.summarizer import detect_sections_from_chunks, summarize_documents
 from services.telemetry import get_system_snapshot
+from services.vector_store import LocalVectorStore
 from services.voice import LocalVoiceService
+
+logging.basicConfig(
+    level=os.environ.get("LOG_LEVEL", "INFO").upper(),
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger("offgrid")
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
@@ -36,7 +58,7 @@ LLM_MODEL = os.environ.get("OPENSET_LLM_MODEL", "openset-llm-2b").strip()
 LLM_TIMEOUT_SECONDS = int(os.environ.get("OPENSET_LLM_TIMEOUT", "120"))
 DEFAULT_SYSTEM_PROMPT = os.environ.get(
     "OPENSET_SYSTEM_PROMPT",
-    "You are a helpful, accurate, and concise AI assistant running locally offline.",
+    "You are a helpful, accurate, and thorough AI assistant running locally offline.",
 )
 ALLOWED_ROLES = {"system", "user", "assistant"}
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
@@ -60,6 +82,19 @@ def _validate_local_url(url: str) -> str:
 
 LLM_BASE_URL = _validate_local_url(LLM_CHAT_URL)
 storage = LocalStorage(DATA_DIR / "assistant.db")
+vector_store = LocalVectorStore(
+    model_dir=Path(
+        os.environ.get(
+            "LOCAL_EMBEDDING_MODEL_DIR",
+            str(MODELS_DIR / "embeddings" / "bge-small-en-v1.5"),
+        )
+    ),
+    index_path=DATA_DIR / "faiss" / "chunks.index",
+)
+memory_manager = ConversationMemoryManager(storage=storage)
+INDEX_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="offgrid-bg")
+MEMORY_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="offgrid-mem")
+_DOC_WARNINGS: dict[str, str] = {}
 voice_service = LocalVoiceService(
     stt_model_dir=Path(
         os.environ.get("LOCAL_STT_MODEL_DIR", str(MODELS_DIR / "stt" / "tiny.en"))
@@ -70,6 +105,12 @@ voice_service = LocalVoiceService(
         )
     ),
 )
+
+if vector_store.is_model_available() and not vector_store.index_path.is_file():
+    try:
+        vector_store.sync_from_storage(storage)
+    except Exception as exc:
+        logger.warning("Initial FAISS sync skipped: %s", exc)
 
 
 def _clamp_float(value, default: float, minimum: float, maximum: float) -> float:
@@ -184,16 +225,63 @@ def _probe_llm() -> dict[str, Any]:
     }
 
 
+def _call_local_llm(
+    messages: list[dict[str, str]],
+    temperature: float = 0.3,
+    max_tokens: int = 512,
+) -> str:
+    """Synchronous helper calling local OpenSet-LLM for summarization and memory compaction."""
+    resp = requests.post(
+        LLM_CHAT_URL,
+        json={
+            "model": LLM_MODEL,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "stream": False,
+        },
+        timeout=LLM_TIMEOUT_SECONDS,
+    )
+    if not resp.ok:
+        raise RuntimeError(_extract_error_message(resp))
+    data = resp.json()
+    choices = data.get("choices") or []
+    if not choices:
+        raise RuntimeError("OpenSet LLM returned no choices.")
+    content = (choices[0].get("message") or {}).get("content") or ""
+    return str(content).strip()
+
+
+def _build_retrieval_query(messages: list[dict[str, str]], last_user_idx: int, last_user: str) -> str:
+    """Enrich short/anaphoric follow-up questions with the prior user turn for better RAG recall."""
+    tokens = tokenize(last_user)
+    low = last_user.lower()
+    is_followup = len(tokens) <= 3 or any(
+        w in low.split() for w in ("this", "that", "it", "above", "those", "these", "elaborate", "briefly")
+    )
+    if not is_followup:
+        return last_user
+    for idx in range(last_user_idx - 1, -1, -1):
+        if messages[idx]["role"] == "user" and messages[idx]["content"].strip():
+            prev = messages[idx]["content"].strip()
+            if prev.lower() != low:
+                return f"{prev} {last_user}"
+            break
+    return last_user
+
+
 def _retrieve_document_context(
     messages: list[dict[str, str]],
     conversation_id: str | None,
     use_documents: bool,
+    selected_document_ids: list[str] | None = None,
 ) -> tuple[list[dict[str, str]], list[dict[str, Any]]]:
-    """Attach top matching PDF chunks to the latest user turn so system prefix stays KV-cached."""
+    """Attach top matching PDF chunks (Hybrid BM25 + FAISS) to the latest user turn."""
     if not use_documents:
         return messages, []
 
-    chunks = storage.get_chunks_for_search(conversation_id)
+    doc_ids = [str(d) for d in selected_document_ids if str(d).strip()] if selected_document_ids else None
+    chunks = storage.get_chunks_for_search(conversation_id, document_ids=doc_ids)
     if not chunks:
         return messages, []
 
@@ -207,13 +295,62 @@ def _retrieve_document_context(
     if last_user_idx == -1 or not last_user:
         return messages, []
 
-    ranked = rank_chunks(last_user, chunks, top_k=3)
+    retrieval_query = _build_retrieval_query(messages, last_user_idx, last_user)
+
+    allowed_ids = {int(c["id"]) for c in chunks if c.get("id") is not None}
+    vector_scores: dict[int, float] = {}
+    if allowed_ids and vector_store.is_model_available():
+        try:
+            vector_scores = vector_store.search(
+                retrieval_query,
+                allowed_chunk_ids=allowed_ids,
+                top_k=max(10, len(doc_ids or []) * 5),
+            )
+        except Exception as exc:
+            logger.warning("FAISS search fallback to BM25-only: %s", exc)
+
+    top_k = 6 if (doc_ids and len(doc_ids) > 1) else 5
+    ranked = hybrid_rank_chunks(
+        retrieval_query,
+        chunks,
+        vector_scores=vector_scores or None,
+        top_k=top_k,
+        ensure_doc_diversity=True,
+    )
     if not ranked:
         return messages, []
 
+    # Pull immediate neighbor chunk after the top hit so multi-chunk procedures/sections stay intact
+    chunk_by_key = {
+        (str(c["document_id"]), int(c["chunk_index"])): c
+        for c in chunks
+    }
+    selected_keys = {(str(s["document_id"]), int(s["chunk_index"])) for s in ranked}
+    top_hit = ranked[0]
+    next_key = (str(top_hit["document_id"]), int(top_hit["chunk_index"]) + 1)
+    if next_key in chunk_by_key and next_key not in selected_keys:
+        nb = chunk_by_key[next_key]
+        ranked.insert(
+            1,
+            {
+                "id": nb.get("id"),
+                "document_id": nb["document_id"],
+                "filename": nb["filename"],
+                "page_number": nb["page_number"],
+                "chunk_index": nb["chunk_index"],
+                "source_type": nb.get("source_type", "text"),
+                "content": nb["content"],
+                "excerpt": nb["content"][:220] + ("..." if len(nb["content"]) > 220 else ""),
+                "score": top_hit.get("score", 1.0),
+                "bm25_score": top_hit.get("bm25_score"),
+                "vector_score": top_hit.get("vector_score"),
+            },
+        )
+
+    max_ctx = 3800 if (doc_ids and len(doc_ids) > 1) else 3400
     augmented = [dict(m) for m in messages]
     augmented[last_user_idx]["content"] = build_rag_user_context(
-        ranked, last_user, max_chars=1350
+        ranked, last_user, max_chars=max_ctx
     )
 
     compact_sources = [
@@ -222,7 +359,10 @@ def _retrieve_document_context(
             "filename": s["filename"],
             "page_number": s["page_number"],
             "chunk_index": s["chunk_index"],
+            "source_type": s.get("source_type", "text"),
             "score": s["score"],
+            "bm25_score": s.get("bm25_score"),
+            "vector_score": s.get("vector_score"),
             "excerpt": s["excerpt"],
         }
         for s in ranked
@@ -342,6 +482,8 @@ def health():
             "model_meta": probe["model_meta"],
             "detail": probe["detail"],
             "voice": voice_service.get_status(),
+            "ocr": get_ocr_status(),
+            "vector_store": vector_store.get_status(),
             "documents": storage.get_document_stats(),
         }
     )
@@ -360,7 +502,9 @@ def chat():
     conversation_id = payload.get("conversation_id")
     persist = bool(payload.get("persist", False))
     use_documents = bool(payload.get("use_documents", True))
+    use_memory = bool(payload.get("use_memory", True))
     use_calculator = bool(payload.get("use_calculator", True))
+    selected_document_ids = payload.get("selected_document_ids")
     temperature = _clamp_float(payload.get("temperature"), 0.7, 0.0, 2.0)
     max_tokens = _clamp_int(payload.get("max_tokens"), 1024, 1, 4096)
 
@@ -377,8 +521,18 @@ def chat():
     except ValueError as exc:
         return jsonify({"error": str(exc), "code": "invalid_messages"}), 400
 
+    memory_manager.storage = storage
+    mem_messages, memory_meta = memory_manager.prepare_messages_with_memory(
+        messages,
+        conversation_id,
+        use_memory=use_memory,
+        vector_store=vector_store,
+    )
     augmented_messages, sources = _retrieve_document_context(
-        messages, conversation_id, use_documents
+        mem_messages,
+        conversation_id,
+        use_documents,
+        selected_document_ids=selected_document_ids if isinstance(selected_document_ids, list) else None,
     )
     calculations: list[dict[str, Any]] = []
     if not sources:
@@ -533,6 +687,8 @@ def chat():
             sources=sources,
             metrics=metrics,
         )
+        if use_memory:
+            _schedule_memory_compaction(conversation_id)
     storage.record_telemetry(
         kind="chat",
         conversation_id=conversation_id,
@@ -555,6 +711,7 @@ def chat():
             "finish_reason": choices[0].get("finish_reason"),
             "sources": sources,
             "calculations": calculations,
+            "memory": memory_meta,
             "metrics": metrics,
         }
     )
@@ -570,7 +727,9 @@ def chat_stream():
     conversation_id = payload.get("conversation_id")
     persist = bool(payload.get("persist", bool(conversation_id)))
     use_documents = bool(payload.get("use_documents", True))
+    use_memory = bool(payload.get("use_memory", True))
     use_calculator = bool(payload.get("use_calculator", True))
+    selected_document_ids = payload.get("selected_document_ids")
     temperature = _clamp_float(payload.get("temperature"), 0.7, 0.0, 2.0)
     max_tokens = _clamp_int(payload.get("max_tokens"), 1024, 1, 4096)
 
@@ -599,8 +758,18 @@ def chat_stream():
     except ValueError as exc:
         return jsonify({"error": str(exc), "code": "invalid_messages"}), 400
 
+    memory_manager.storage = storage
+    mem_messages, memory_meta = memory_manager.prepare_messages_with_memory(
+        messages,
+        conversation_id,
+        use_memory=use_memory,
+        vector_store=vector_store,
+    )
     augmented_messages, sources = _retrieve_document_context(
-        messages, conversation_id, use_documents
+        mem_messages,
+        conversation_id,
+        use_documents,
+        selected_document_ids=selected_document_ids if isinstance(selected_document_ids, list) else None,
     )
     calculations: list[dict[str, Any]] = []
     if not sources:
@@ -633,6 +802,7 @@ def chat_stream():
                 "conversation_id": conversation_id,
                 "sources": sources,
                 "calculations": calculations,
+                "memory": memory_meta,
             },
         )
 
@@ -719,6 +889,8 @@ def chat_stream():
                     sources=sources,
                     metrics=metrics,
                 )
+                if use_memory:
+                    _schedule_memory_compaction(conversation_id)
 
             storage.record_telemetry(
                 kind="chat_stream",
@@ -940,83 +1112,259 @@ def export_conversation(conv_id: str):
     )
 
 
-# ---- PDF Upload & Document QA ----
+def _schedule_memory_compaction(conversation_id: str | None) -> None:
+    if not conversation_id:
+        return
+    def _task():
+        try:
+            memory_manager.storage = storage
+            memory_manager.maybe_summarize_conversation(conversation_id, _call_local_llm)
+        except Exception as exc:
+            logger.debug("Background memory compaction skipped: %s", exc)
+    MEMORY_EXECUTOR.submit(_task)
+
+
+def _process_uploaded_document(
+    *,
+    doc_id: str,
+    conversation_id: str | None,
+    filename: str,
+    raw_bytes: bytes,
+    is_image: bool,
+    placeholder_created: bool,
+) -> tuple[dict[str, Any], float]:
+    t0 = time.perf_counter()
+    if is_image:
+        extraction = extract_image_with_ocr(raw_bytes)
+    else:
+        extraction = extract_pdf_with_ocr(raw_bytes)
+
+    pages = extraction["pages"]
+    if not pages:
+        raise ValueError(
+            "No selectable or OCR-readable text found in this document."
+        )
+
+    chunks = chunk_pages(pages)
+    char_count = sum(len(p["text"]) for p in pages)
+    page_count = int(extraction.get("page_count") or len(pages))
+    ocr_pages = int(extraction.get("ocr_pages") or 0)
+    text_pages = int(extraction.get("text_pages") or 0)
+    method = str(extraction.get("extraction_method") or "pypdf")
+    file_hash = hashlib.sha256(raw_bytes).hexdigest()
+
+    if placeholder_created:
+        doc = storage.complete_document_indexing(
+            doc_id=doc_id,
+            conversation_id=conversation_id,
+            page_count=page_count,
+            chunks=chunks,
+            char_count=char_count,
+            ocr_pages=ocr_pages,
+            text_pages=text_pages,
+            extraction_method=method,
+        )
+    else:
+        doc = storage.save_document(
+            doc_id=doc_id,
+            conversation_id=conversation_id,
+            filename=filename,
+            file_size=len(raw_bytes),
+            page_count=page_count,
+            chunks=chunks,
+            char_count=char_count,
+            ocr_pages=ocr_pages,
+            text_pages=text_pages,
+            extraction_method=method,
+            file_hash=file_hash,
+        )
+
+    emb_stats = {"total": len(chunks), "encoded": 0, "reused": 0}
+    if vector_store.is_model_available():
+        try:
+            db_chunks = storage.get_chunks_for_search(document_ids=[doc_id])
+            emb_stats = vector_store.index_chunks(db_chunks, storage)
+        except Exception as exc:
+            logger.warning("FAISS indexing skipped for %s: %s", filename, exc)
+
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    storage.record_telemetry(
+        kind="ocr" if ocr_pages > 0 else "pdf",
+        conversation_id=conversation_id,
+        model=f"{method}+faiss" if emb_stats["encoded"] or emb_stats["reused"] else f"{method}+bm25",
+        total_ms=elapsed_ms,
+        total_tokens=sum(c["token_count"] for c in chunks),
+        status="ok",
+    )
+    if doc is not None:
+        doc["embedding_stats"] = emb_stats
+        if extraction.get("ocr_warning"):
+            doc["ocr_warning"] = extraction["ocr_warning"]
+            _DOC_WARNINGS[doc_id] = extraction["ocr_warning"]
+            if len(_DOC_WARNINGS) > 200:
+                _DOC_WARNINGS.pop(next(iter(_DOC_WARNINGS)))
+    return doc or {"id": doc_id, "status": "ready"}, elapsed_ms
+
+
+# ---- Conversation Memory Endpoints ----
+
+
+@app.route("/api/conversations/<conv_id>/memory", methods=["GET"])
+def get_conversation_memory_route(conv_id: str):
+    if not storage.get_conversation(conv_id, include_details=False):
+        return jsonify({"error": "Conversation not found."}), 404
+    memory_manager.storage = storage
+    mem = memory_manager.get_memory(conv_id)
+    return jsonify({"memory": mem})
+
+
+@app.route("/api/conversations/<conv_id>/memory/summarize", methods=["POST"])
+def summarize_conversation_memory_route(conv_id: str):
+    if not storage.get_conversation(conv_id, include_details=False):
+        return jsonify({"error": "Conversation not found."}), 404
+    memory_manager.storage = storage
+    try:
+        mem = memory_manager.maybe_summarize_conversation(conv_id, _call_local_llm, force=True)
+        return jsonify({"memory": mem})
+    except Exception as exc:
+        return jsonify({"error": f"Memory summarization failed: {exc}"}), 500
+
+
+@app.route("/api/conversations/<conv_id>/memory", methods=["DELETE"])
+def clear_conversation_memory_route(conv_id: str):
+    if not storage.get_conversation(conv_id, include_details=False):
+        return jsonify({"error": "Conversation not found."}), 404
+    memory_manager.storage = storage
+    cleared = memory_manager.clear_memory(conv_id)
+    return jsonify({"cleared": cleared})
+
+
+# ---- PDF / OCR Upload, Multi-Document QA & Summarization ----
 
 
 @app.route("/api/documents", methods=["GET"])
 def list_documents():
     conv_id = request.args.get("conversation_id")
-    docs = storage.list_documents(conversation_id=conv_id or None)
+    include_all = request.args.get("all", "").lower() in {"1", "true", "yes"}
+    docs = storage.list_documents(conversation_id=conv_id or None, include_all=include_all)
     return jsonify({"documents": docs})
 
 
 @app.route("/api/documents/upload", methods=["POST"])
 def upload_document():
-    t0 = time.perf_counter()
     if "file" not in request.files:
-        return jsonify({"error": "No PDF file provided under 'file' field."}), 400
+        return jsonify({"error": "No file provided under 'file' field."}), 400
 
     uploaded = request.files["file"]
     filename = Path(uploaded.filename or "document.pdf").name
-    if not filename.lower().endswith(".pdf"):
-        return jsonify({"error": "Only .pdf files are supported."}), 400
+    ext = Path(filename).suffix.lower()
+    is_pdf = ext == ".pdf"
+    is_image = ext in SUPPORTED_IMAGE_EXTENSIONS
+    if not is_pdf and not is_image:
+        return jsonify(
+            {
+                "error": "Unsupported file type. Upload a .pdf or image (.png, .jpg, .jpeg, .webp, .tiff)."
+            }
+        ), 400
 
     raw_bytes = uploaded.read()
     if not raw_bytes:
-        return jsonify({"error": "Uploaded PDF is empty."}), 400
+        return jsonify({"error": "Uploaded file is empty."}), 400
     if len(raw_bytes) > MAX_PDF_BYTES:
-        return jsonify({"error": f"PDF exceeds maximum size of {MAX_PDF_BYTES // (1024 * 1024)} MB."}), 413
-    if not raw_bytes.lstrip().startswith(b"%PDF-"):
+        return jsonify({"error": f"File exceeds maximum size of {MAX_PDF_BYTES // (1024 * 1024)} MB."}), 413
+    if is_pdf and b"%PDF-" not in raw_bytes[:1024]:
         return jsonify({"error": "Invalid PDF file header."}), 400
 
     conversation_id = request.form.get("conversation_id") or None
     if conversation_id and not storage.get_conversation(conversation_id, include_details=False):
         storage.create_conversation(conv_id=conversation_id)
 
-    try:
-        pages = extract_pdf_pages(raw_bytes)
-    except Exception as exc:
-        return jsonify({"error": f"Failed to parse PDF: {exc}"}), 400
-
-    if not pages:
-        return jsonify(
-            {
-                "error": "No selectable text found in this PDF (scanned image-only PDFs require OCR)."
-            }
-        ), 422
-
-    chunks = chunk_pages(pages)
-    char_count = sum(len(p["text"]) for p in pages)
+    async_mode = (
+        request.form.get("async", request.args.get("async", "")).lower()
+        in {"1", "true", "yes"}
+    )
     doc_id = str(uuid.uuid4())
-    doc = storage.save_document(
-        doc_id=doc_id,
-        conversation_id=conversation_id,
-        filename=filename,
-        file_size=len(raw_bytes),
-        page_count=len(pages),
-        chunks=chunks,
-        char_count=char_count,
-    )
+    file_hash = hashlib.sha256(raw_bytes).hexdigest()
 
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    storage.record_telemetry(
-        kind="pdf",
-        conversation_id=conversation_id,
-        model="pypdf+bm25",
-        total_ms=elapsed_ms,
-        total_tokens=sum(c["token_count"] for c in chunks),
-        status="ok",
-    )
+    if async_mode:
+        doc = storage.create_document_placeholder(
+            doc_id=doc_id,
+            conversation_id=conversation_id,
+            filename=filename,
+            file_size=len(raw_bytes),
+            file_hash=file_hash,
+            status="processing",
+        )
+
+        def _bg_worker() -> None:
+            try:
+                _process_uploaded_document(
+                    doc_id=doc_id,
+                    conversation_id=conversation_id,
+                    filename=filename,
+                    raw_bytes=raw_bytes,
+                    is_image=is_image,
+                    placeholder_created=True,
+                )
+            except Exception as exc:
+                logger.exception("Background indexing failed for %s", filename)
+                storage.fail_document_indexing(doc_id, str(exc))
+
+        INDEX_EXECUTOR.submit(_bg_worker)
+        return jsonify({"document": doc, "processing": True}), 202
+
+    try:
+        doc, elapsed_ms = _process_uploaded_document(
+            doc_id=doc_id,
+            conversation_id=conversation_id,
+            filename=filename,
+            raw_bytes=raw_bytes,
+            is_image=is_image,
+            placeholder_created=False,
+        )
+    except RuntimeError as exc:
+        return jsonify({"error": str(exc)}), 422
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 422
+    except Exception as exc:
+        return jsonify({"error": f"Failed to parse document: {exc}"}), 400
 
     return jsonify({"document": doc, "index_ms": round(elapsed_ms, 1)}), 201
 
 
+@app.route("/api/documents/<doc_id>/status", methods=["GET"])
+def get_document_status(doc_id: str):
+    doc = storage.get_document(doc_id)
+    if not doc:
+        return jsonify({"error": "Document not found."}), 404
+    warning = _DOC_WARNINGS.get(doc_id)
+    if warning and not doc.get("ocr_warning"):
+        doc["ocr_warning"] = warning
+    return jsonify({"document": doc})
+
+
+@app.route("/api/documents/<doc_id>/sections", methods=["GET"])
+def get_document_sections(doc_id: str):
+    doc = storage.get_document(doc_id)
+    if not doc:
+        return jsonify({"error": "Document not found."}), 404
+    chunks = storage.get_chunks_for_search(document_ids=[doc_id])
+    sections = detect_sections_from_chunks(chunks)
+    return jsonify({"document_id": doc_id, "sections": sections})
+
+
 @app.route("/api/documents/<doc_id>", methods=["DELETE"])
 def delete_document(doc_id: str):
+    chunk_ids = storage.get_document_chunk_ids(doc_id)
     deleted = storage.delete_document(doc_id)
     if not deleted:
         return jsonify({"error": "Document not found."}), 404
-    return jsonify({"deleted": True})
+    if chunk_ids:
+        try:
+            vector_store.remove_chunk_ids(chunk_ids)
+        except Exception as exc:
+            logger.warning("Failed removing FAISS vectors for %s: %s", doc_id, exc)
+    return jsonify({"deleted": True, "removed_vectors": len(chunk_ids)})
 
 
 @app.route("/api/documents/search", methods=["POST"])
@@ -1024,10 +1372,254 @@ def search_documents():
     payload = request.get_json(silent=True) or {}
     query = str(payload.get("query") or "").strip()
     conversation_id = payload.get("conversation_id") or None
-    top_k = _clamp_int(payload.get("top_k"), 4, 1, 10)
-    chunks = storage.get_chunks_for_search(conversation_id)
-    matches = rank_chunks(query, chunks, top_k=top_k)
-    return jsonify({"matches": matches})
+    document_ids = payload.get("document_ids")
+    mode = str(payload.get("mode") or "hybrid").lower()
+    top_k = _clamp_int(payload.get("top_k"), 4, 1, 15)
+
+    doc_ids = [str(d) for d in document_ids if str(d).strip()] if isinstance(document_ids, list) else None
+    chunks = storage.get_chunks_for_search(conversation_id, document_ids=doc_ids)
+    if not chunks:
+        return jsonify({"matches": []})
+
+    if mode == "bm25":
+        matches = rank_chunks(query, chunks, top_k=top_k)
+        return jsonify({"matches": matches, "mode": "bm25"})
+
+    allowed_ids = {int(c["id"]) for c in chunks if c.get("id") is not None}
+    vector_scores: dict[int, float] = {}
+    if allowed_ids and vector_store.is_model_available():
+        try:
+            vector_scores = vector_store.search(query, allowed_chunk_ids=allowed_ids, top_k=max(top_k * 3, 10))
+        except Exception as exc:
+            logger.warning("Vector search fallback: %s", exc)
+
+    if mode == "vector":
+        matches = hybrid_rank_chunks(
+            query,
+            chunks,
+            vector_scores=vector_scores or None,
+            top_k=top_k,
+            bm25_weight=0.0,
+            vector_weight=1.0,
+        )
+    else:
+        matches = hybrid_rank_chunks(query, chunks, vector_scores=vector_scores or None, top_k=top_k)
+    return jsonify({"matches": matches, "mode": mode})
+
+
+def _prepare_summarization_inputs(payload: dict[str, Any]) -> dict[str, Any]:
+    conversation_id = payload.get("conversation_id") or None
+    document_ids = payload.get("document_ids")
+    mode = str(payload.get("mode") or "short").lower()
+    topic = str(payload.get("topic") or "").strip()
+    section_query = str(payload.get("section_query") or "").strip()
+    page_start = payload.get("page_start")
+    page_end = payload.get("page_end")
+
+    doc_ids = [str(d) for d in document_ids if str(d).strip()] if isinstance(document_ids, list) else None
+    chunks = storage.get_chunks_for_search(conversation_id, document_ids=doc_ids)
+    if not chunks:
+        raise ValueError("No indexed documents available to summarize.")
+    if mode == "compare" and len({str(c["document_id"]) for c in chunks}) < 2:
+        raise ValueError("Select at least 2 indexed documents to compare.")
+
+    p_start = _clamp_int(page_start, 1, 1, 10000) if page_start not in (None, "") else None
+    p_end = _clamp_int(page_end, 10000, 1, 10000) if page_end not in (None, "") else None
+
+    vector_scores: dict[int, float] = {}
+    search_q = topic or section_query
+    if search_q and vector_store.is_model_available():
+        allowed_ids = {int(c["id"]) for c in chunks if c.get("id") is not None}
+        try:
+            vector_scores = vector_store.search(search_q, allowed_chunk_ids=allowed_ids, top_k=12)
+        except Exception:
+            vector_scores = {}
+
+    return {
+        "conversation_id": conversation_id,
+        "chunks": chunks,
+        "mode": mode,
+        "topic": topic,
+        "section_query": section_query,
+        "page_start": p_start,
+        "page_end": p_end,
+        "vector_scores": vector_scores,
+        "save_to_chat": bool(payload.get("save_to_chat", True)),
+    }
+
+
+def _run_summarization_core(
+    prepared: dict[str, Any],
+    on_progress=None,
+) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    conversation_id = prepared["conversation_id"]
+    topic = prepared["topic"]
+    section_query = prepared["section_query"]
+
+    result = summarize_documents(
+        prepared["chunks"],
+        _call_local_llm,
+        mode=prepared["mode"],
+        topic=topic,
+        section_query=section_query,
+        page_start=prepared["page_start"],
+        page_end=prepared["page_end"],
+        vector_scores=prepared["vector_scores"] or None,
+        on_progress=on_progress,
+    )
+
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    storage.record_telemetry(
+        kind="summary",
+        conversation_id=conversation_id,
+        model=LLM_MODEL,
+        total_ms=elapsed_ms,
+        status="ok",
+    )
+    if prepared["save_to_chat"] and conversation_id:
+        if not storage.get_conversation(conversation_id, include_details=False):
+            storage.create_conversation(conv_id=conversation_id)
+        title_map = {
+            "short": "Short Summary",
+            "detailed": "Detailed Summary",
+            "key_points": "Key Points",
+            "study_notes": "Study Notes",
+            "section": "Section Summary",
+            "topic": f"Topic Summary: {topic or 'Document'}",
+            "compare": "Document Comparison",
+        }
+        label = title_map.get(result["mode"], "Document Summary")
+        docs_label = ", ".join(result["documents"])
+        storage.add_message(
+            conversation_id,
+            "user",
+            f"[{label}] {docs_label}" + (f" — {topic or section_query}" if (topic or section_query) else ""),
+        )
+        storage.add_message(
+            conversation_id,
+            "assistant",
+            result["summary"],
+            metrics={"total_ms": round(elapsed_ms, 1), "strategy": result["strategy"]},
+        )
+
+    result["total_ms"] = round(elapsed_ms, 1)
+    return result
+
+
+def _execute_summarization(payload: dict[str, Any]):
+    t0 = time.perf_counter()
+    conversation_id = payload.get("conversation_id") or None
+    try:
+        prepared = _prepare_summarization_inputs(payload)
+        result = _run_summarization_core(prepared)
+        return jsonify(result)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except requests.ConnectionError:
+        storage.record_telemetry(
+            kind="summary",
+            conversation_id=conversation_id,
+            model=LLM_MODEL,
+            total_ms=(time.perf_counter() - t0) * 1000.0,
+            status="error",
+            error="llm_unreachable",
+        )
+        return jsonify({"error": f"Could not connect to OpenSet LLM at {LLM_CHAT_URL}."}), 503
+    except Exception as exc:
+        storage.record_telemetry(
+            kind="summary",
+            conversation_id=conversation_id,
+            model=LLM_MODEL,
+            total_ms=(time.perf_counter() - t0) * 1000.0,
+            status="error",
+            error=str(exc)[:160],
+        )
+        return jsonify({"error": f"Summarization failed: {exc}"}), 500
+
+
+@app.route("/api/documents/summarize", methods=["POST"])
+def summarize_documents_route():
+    payload = request.get_json(silent=True) or {}
+    return _execute_summarization(payload)
+
+
+@app.route("/api/documents/summarize/stream", methods=["POST"])
+def summarize_documents_stream_route():
+    payload = request.get_json(silent=True) or {}
+    conversation_id = payload.get("conversation_id") or None
+    t0 = time.perf_counter()
+    try:
+        prepared = _prepare_summarization_inputs(payload)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    event_q: queue.Queue[tuple[str, Any]] = queue.Queue()
+
+    def _worker() -> None:
+        try:
+            res = _run_summarization_core(
+                prepared,
+                on_progress=lambda ev: event_q.put(("progress", ev)),
+            )
+            event_q.put(("done", res))
+        except ValueError as exc:
+            event_q.put(("error", {"error": str(exc), "code": "invalid_summary"}))
+        except requests.ConnectionError:
+            storage.record_telemetry(
+                kind="summary",
+                conversation_id=conversation_id,
+                model=LLM_MODEL,
+                total_ms=(time.perf_counter() - t0) * 1000.0,
+                status="error",
+                error="llm_unreachable",
+            )
+            event_q.put(
+                (
+                    "error",
+                    {"error": f"Could not connect to OpenSet LLM at {LLM_CHAT_URL}.", "code": "llm_unreachable"},
+                )
+            )
+        except Exception as exc:
+            storage.record_telemetry(
+                kind="summary",
+                conversation_id=conversation_id,
+                model=LLM_MODEL,
+                total_ms=(time.perf_counter() - t0) * 1000.0,
+                status="error",
+                error=str(exc)[:160],
+            )
+            event_q.put(("error", {"error": f"Summarization failed: {exc}", "code": "summary_error"}))
+
+    threading.Thread(target=_worker, daemon=True, name="offgrid-summary").start()
+
+    def generate():
+        yield _sse_event("progress", {"stage": "starting", "step": 0, "total": 1})
+        while True:
+            try:
+                ev_type, ev_data = event_q.get(timeout=5.0)
+            except queue.Empty:
+                yield ": keepalive\n\n"
+                continue
+            yield _sse_event(ev_type, ev_data)
+            if ev_type in {"done", "error"}:
+                break
+
+    return Response(
+        stream_with_context(generate()),
+        mimetype="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.route("/api/documents/compare", methods=["POST"])
+def compare_documents_route():
+    payload = request.get_json(silent=True) or {}
+    document_ids = payload.get("document_ids") or []
+    if not isinstance(document_ids, list) or len(document_ids) < 2:
+        return jsonify({"error": "Select at least 2 documents to compare."}), 400
+    payload["mode"] = "compare"
+    return _execute_summarization(payload)
 
 
 # ---- Local Voice Input (STT) & Output (TTS) ----
@@ -1050,8 +1642,9 @@ def voice_transcribe():
     if len(raw_bytes) > MAX_AUDIO_BYTES:
         return jsonify({"error": "Audio recording exceeds size limit."}), 413
 
+    language = request.form.get("language") or None
     try:
-        result = voice_service.transcribe(raw_bytes)
+        result = voice_service.transcribe(raw_bytes, language=language)
         storage.record_telemetry(
             kind="stt",
             model=voice_service.get_status()["stt"]["model"],
@@ -1077,12 +1670,13 @@ def voice_synthesize():
     payload = request.get_json(silent=True) or {}
     text = str(payload.get("text") or "").strip()
     speed = _clamp_float(payload.get("speed"), 1.0, 0.65, 1.6)
+    voice_id = payload.get("voice_id") or None
 
     if not text:
         return jsonify({"error": "Text is required for speech synthesis."}), 400
 
     try:
-        wav_bytes, elapsed_ms = voice_service.synthesize(text, speed=speed)
+        wav_bytes, elapsed_ms = voice_service.synthesize(text, speed=speed, voice_id=voice_id)
         storage.record_telemetry(
             kind="tts",
             model=voice_service.get_status()["tts"]["model"],
@@ -1132,6 +1726,8 @@ def get_metrics():
                 "meta": probe["model_meta"],
             },
             "voice": voice_service.get_status(),
+            "ocr": get_ocr_status(),
+            "vector_store": vector_store.get_status(),
             "documents": storage.get_document_stats(),
             "summary": telemetry["summary"],
             "recent_runs": telemetry["recent_runs"],

@@ -15,6 +15,9 @@
     temperature: 0.7,
     maxTokens: 1024,
     voiceSpeed: 1.0,
+    voiceId: "",
+    sttLanguage: "en",
+    useMemory: true,
     streamResponses: true,
     voiceAutoSend: false,
     autoSpeak: false,
@@ -51,6 +54,8 @@
 
   const newChatBtn = document.getElementById("new-chat-btn");
   const headerNewChatBtn = document.getElementById("header-new-chat-btn");
+  const docsManagerBtn = document.getElementById("docs-manager-btn");
+  const docsCountBadge = document.getElementById("docs-count-badge");
   const clearChatBtn = document.getElementById("clear-chat-btn");
   const exportChatBtn = document.getElementById("export-chat-btn");
   const chatSearchInput = document.getElementById("chat-search-input");
@@ -80,6 +85,8 @@
   const attachmentsBar = document.getElementById("attachments-bar");
   const attachmentsList = document.getElementById("attachments-list");
   const useDocsCheckbox = document.getElementById("use-docs-checkbox");
+  const quickSummarizeBtn = document.getElementById("quick-summarize-btn");
+  const quickCompareBtn = document.getElementById("quick-compare-btn");
 
   const micBtn = document.getElementById("mic-btn");
   const autoSpeakBtn = document.getElementById("auto-speak-btn");
@@ -132,11 +139,31 @@
   const maxTokensInput = document.getElementById("max-tokens-input");
   const voiceSpeedInput = document.getElementById("voice-speed-input");
   const voiceSpeedValue = document.getElementById("voice-speed-value");
+  const voiceSelect = document.getElementById("voice-select");
+  const sttLangSelect = document.getElementById("stt-lang-select");
   const streamToggleInput = document.getElementById("stream-toggle-input");
   const voiceAutosendInput = document.getElementById("voice-autosend-input");
+  const memoryToggleInput = document.getElementById("memory-toggle-input");
+  const memoryPreviewText = document.getElementById("memory-preview-text");
+  const summarizeMemoryBtn = document.getElementById("summarize-memory-btn");
+  const clearMemoryBtn = document.getElementById("clear-memory-btn");
   const saveSettingsBtn = document.getElementById("save-settings-btn");
   const resetSettingsBtn = document.getElementById("reset-settings-btn");
   const clearAllHistoryBtn = document.getElementById("clear-all-history-btn");
+
+  // Document Manager & Summary Modal
+  const docsModal = document.getElementById("docs-modal");
+  const closeDocsModalBtn = document.getElementById("close-docs-modal-btn");
+  const docsShowAllInput = document.getElementById("docs-show-all-input");
+  const docsUploadMoreBtn = document.getElementById("docs-upload-more-btn");
+  const docsManagerList = document.getElementById("docs-manager-list");
+  const summaryModeSelect = document.getElementById("summary-mode-select");
+  const summaryTopicInput = document.getElementById("summary-topic-input");
+  const summaryPagesRow = document.getElementById("summary-pages-row");
+  const summaryPageStart = document.getElementById("summary-page-start");
+  const summaryPageEnd = document.getElementById("summary-page-end");
+  const summaryStatusText = document.getElementById("summary-status-text");
+  const runSummaryBtn = document.getElementById("run-summary-btn");
 
   // Rename Modal
   const renameModal = document.getElementById("rename-modal");
@@ -166,6 +193,8 @@
   let renameTargetId = null;
   let lastFailedPrompt = null;
   let dashboardTimer = null;
+  let selectedDocIds = new Set();
+  let workspaceDocs = [];
 
   // Voice State
   let mediaRecorder = null;
@@ -724,6 +753,14 @@
             typeof saved.maxTokens === "number" ? saved.maxTokens : DEFAULT_SETTINGS.maxTokens,
           voiceSpeed:
             typeof saved.voiceSpeed === "number" ? saved.voiceSpeed : DEFAULT_SETTINGS.voiceSpeed,
+          voiceId:
+            typeof saved.voiceId === "string" ? saved.voiceId : DEFAULT_SETTINGS.voiceId,
+          sttLanguage:
+            typeof saved.sttLanguage === "string"
+              ? saved.sttLanguage
+              : DEFAULT_SETTINGS.sttLanguage,
+          useMemory:
+            typeof saved.useMemory === "boolean" ? saved.useMemory : DEFAULT_SETTINGS.useMemory,
           streamResponses:
             typeof saved.streamResponses === "boolean"
               ? saved.streamResponses
@@ -848,6 +885,11 @@
     renderHistory();
     renderAttachments();
     renderMessages();
+    for (const doc of activeChat?.documents || []) {
+      if (doc.status === "processing" && !activePollDocIds.has(doc.id)) {
+        watchBackgroundDocument(doc.id, activeChat.id);
+      }
+    }
   }
 
   async function initializeWorkspace() {
@@ -1008,23 +1050,77 @@
     }
   }
 
+  function getSelectedDocumentIds() {
+    const docs = activeChat?.documents || [];
+    if (!docs.length && selectedDocIds.size === 0) return [];
+    const activeIds = new Set(docs.map((d) => d.id));
+    const chosen = [...selectedDocIds].filter((id) => activeIds.has(id) || workspaceDocs.some((w) => w.id === id));
+    return chosen;
+  }
+
   // Rendering: Attachments
   function renderAttachments() {
     const docs = activeChat?.documents || [];
     attachmentsList.innerHTML = "";
     attachmentsBar.classList.toggle("hidden", docs.length === 0);
 
+    if (docsCountBadge) {
+      docsCountBadge.textContent = String(docs.length);
+      docsCountBadge.classList.toggle("hidden", docs.length === 0);
+    }
+
+    // Default-select ready documents and unselect failed ones
+    docs.forEach((d) => {
+      if (d.status === "error") {
+        selectedDocIds.delete(d.id);
+      } else if (!selectedDocIds.has(d.id) && !d._userDeselected) {
+        selectedDocIds.add(d.id);
+      }
+    });
+
     for (const doc of docs) {
       const chip = document.createElement("div");
       chip.className = "attachment-chip";
+      if (doc.status === "error" && doc.error) {
+        chip.title = doc.error;
+      }
+      const isSelected = doc.status !== "error" && selectedDocIds.has(doc.id);
+      const errTitle = escapeHtml(doc.error || "Document indexing failed");
+      const methodBadge =
+        doc.status === "processing"
+          ? '<span class="doc-badge processing">Indexing...</span>'
+          : doc.status === "error"
+            ? `<span class="doc-badge err" title="${errTitle}">Failed</span>`
+            : doc.ocr_pages > 0
+              ? `<span class="doc-badge ocr">${doc.extraction_method === "hybrid" ? "Hybrid OCR" : "OCR"}</span>`
+              : "";
       chip.innerHTML = `
+        <input type="checkbox" class="doc-chip-check" ${isSelected ? "checked" : ""} ${doc.status === "error" ? "disabled" : ""} title="${doc.status === "error" ? errTitle : "Include in Q&amp;A and comparison"}">
         <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
         <span>${escapeHtml(doc.filename)}</span>
+        ${methodBadge}
         <span class="attachment-chip-meta">${doc.page_count}p · ${doc.chunk_count} chunks</span>
-        <button class="attachment-remove" type="button" title="Remove PDF from chat" aria-label="Remove PDF">&times;</button>
+        <button class="attachment-remove" type="button" title="Remove document from chat" aria-label="Remove document">&times;</button>
       `;
+      const cb = chip.querySelector(".doc-chip-check");
+      cb.addEventListener("change", () => {
+        if (cb.checked) {
+          doc._userDeselected = false;
+          selectedDocIds.add(doc.id);
+        } else {
+          doc._userDeselected = true;
+          selectedDocIds.delete(doc.id);
+        }
+        if (quickCompareBtn) {
+          quickCompareBtn.classList.toggle("hidden", getSelectedDocumentIds().length < 2);
+        }
+      });
       chip.querySelector(".attachment-remove").addEventListener("click", () => deleteDocument(doc.id));
       attachmentsList.appendChild(chip);
+    }
+
+    if (quickCompareBtn) {
+      quickCompareBtn.classList.toggle("hidden", getSelectedDocumentIds().length < 2);
     }
   }
 
@@ -1045,10 +1141,10 @@
       <p>Privacy-focused local AI assistant powered by OpenSet-LLM, SQLite history, offline PDF Q&amp;A, Whisper STT, and Piper TTS.</p>
       <div class="capability-pills">
         <span class="capability-pill">Live SSE Streaming</span>
-        <span class="capability-pill">Offline Math &amp; LaTeX</span>
-        <span class="capability-pill">Local PDF Q&amp;A</span>
-        <span class="capability-pill">Offline Voice In/Out</span>
-        <span class="capability-pill">Performance Telemetry</span>
+        <span class="capability-pill">Tesseract OCR + Hybrid RAG</span>
+        <span class="capability-pill">FAISS Vector Search</span>
+        <span class="capability-pill">Map-Reduce Summaries</span>
+        <span class="capability-pill">Offline Voice &amp; Memory</span>
       </div>
       <div class="starter-grid"></div>
     `;
@@ -1507,6 +1603,8 @@
           temperature: settings.temperature,
           max_tokens: settings.maxTokens,
           use_documents: useDocsCheckbox.checked,
+          selected_document_ids: getSelectedDocumentIds(),
+          use_memory: settings.useMemory,
           use_calculator: true,
         }),
         signal: controller.signal,
@@ -1629,6 +1727,8 @@
           temperature: settings.temperature,
           max_tokens: settings.maxTokens,
           use_documents: useDocsCheckbox.checked,
+          selected_document_ids: getSelectedDocumentIds(),
+          use_memory: settings.useMemory,
           use_calculator: true,
         }),
         signal: controller.signal,
@@ -1677,23 +1777,108 @@
     await sendMessage(lastUser.content, true);
   }
 
-  // PDF Upload & Document QA
+  // PDF & Scanned Image Upload, Polling, & Document QA
+  const SUPPORTED_DOC_EXTS = [".pdf", ".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp"];
+  const activePollDocIds = new Set();
+
+  async function pollDocumentUntilReady(docId) {
+    if (activePollDocIds.has(docId)) return null;
+    activePollDocIds.add(docId);
+    try {
+      let consecutiveNetErrors = 0;
+      for (let i = 0; i < 180; i++) {
+        await new Promise((r) => setTimeout(r, 650));
+        let res;
+        try {
+          res = await apiJson(`/api/documents/${encodeURIComponent(docId)}/status`);
+          consecutiveNetErrors = 0;
+        } catch (netErr) {
+          const msg = netErr instanceof Error ? netErr.message : "";
+          if (msg.includes("Document not found")) {
+            return null;
+          }
+          consecutiveNetErrors += 1;
+          if (consecutiveNetErrors >= 5) throw netErr;
+          continue;
+        }
+
+        const doc = res.document;
+        if (!doc) return null;
+        if (doc.status === "ready") return doc;
+        if (doc.status === "error") {
+          throw new Error(doc.error || "Document indexing failed.");
+        }
+      }
+      throw new Error("Timed out waiting for background OCR/indexing.");
+    } finally {
+      activePollDocIds.delete(docId);
+    }
+  }
+
+  function watchBackgroundDocument(docId, convId) {
+    pollDocumentUntilReady(docId)
+      .then(async (doc) => {
+        if (doc && doc.ocr_warning) {
+          showError(doc.ocr_warning);
+        }
+        if (activeChat && activeChat.id === convId) {
+          await loadConversation(convId);
+        }
+        await refreshConversations();
+        if (docsModal && !docsModal.classList.contains("hidden")) {
+          await refreshDocsManager();
+        }
+      })
+      .catch(async (err) => {
+        selectedDocIds.delete(docId);
+        showError(err instanceof Error ? err.message : "Document indexing failed.");
+        if (activeChat && activeChat.id === convId) {
+          await loadConversation(convId).catch(() => {});
+        }
+        await refreshConversations().catch(() => {});
+        if (docsModal && !docsModal.classList.contains("hidden")) {
+          await refreshDocsManager().catch(() => {});
+        }
+      });
+  }
+
   async function uploadPdfFiles(fileList) {
-    if (!fileList || !fileList.length || !activeChat) return;
+    const files = Array.from(fileList || []);
+    if (!files.length || !activeChat) return;
     hideError();
 
-    for (const file of fileList) {
-      if (!file.name.toLowerCase().endsWith(".pdf")) {
-        showError(`"${file.name}" is not a PDF file.`);
+    const targetChatId = activeChat.id;
+    let uploadedAny = false;
+
+    for (const file of files) {
+      const lower = file.name.toLowerCase();
+      if (!SUPPORTED_DOC_EXTS.some((ext) => lower.endsWith(ext))) {
+        showError(`"${file.name}" is not a supported PDF or image file.`);
         continue;
       }
       const form = new FormData();
       form.append("file", file);
-      form.append("conversation_id", activeChat.id);
+      form.append("conversation_id", targetChatId);
+      // Always index asynchronously in background so UI never freezes and subsequent uploads work immediately
+      form.append("async", "true");
 
       try {
         attachPdfBtn.disabled = true;
-        await apiJson("/api/documents/upload", { method: "POST", body: form });
+        const resp = await fetch("/api/documents/upload", { method: "POST", body: form });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          throw new Error(data.error || `Upload failed (${resp.status})`);
+        }
+        if (data.document?.id) {
+          uploadedAny = true;
+          selectedDocIds.add(data.document.id);
+          if (data.document.ocr_warning) {
+            showError(data.document.ocr_warning);
+          }
+          if (resp.status === 202 || data.document.status === "processing") {
+            watchBackgroundDocument(data.document.id, targetChatId);
+          }
+        }
       } catch (err) {
         showError(err instanceof Error ? err.message : `Failed to upload ${file.name}`);
       } finally {
@@ -1701,14 +1886,33 @@
       }
     }
 
-    await loadConversation(activeChat.id);
-    await refreshConversations();
+    if (uploadedAny && activeChat && activeChat.id === targetChatId) {
+      await loadConversation(targetChatId);
+      await refreshConversations();
+      if (docsModal && !docsModal.classList.contains("hidden")) {
+        await refreshDocsManager();
+      }
+    }
   }
 
   async function deleteDocument(docId) {
-    await apiJson(`/api/documents/${encodeURIComponent(docId)}`, { method: "DELETE" });
-    await loadConversation(activeChat.id);
+    selectedDocIds.delete(docId);
+    activePollDocIds.delete(docId);
+    try {
+      await apiJson(`/api/documents/${encodeURIComponent(docId)}`, { method: "DELETE" });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "";
+      if (!msg.includes("Document not found")) {
+        showError(msg || "Failed to remove document.");
+      }
+    }
+    if (activeChat) {
+      await loadConversation(activeChat.id);
+    }
     await refreshConversations();
+    if (docsModal && !docsModal.classList.contains("hidden")) {
+      await refreshDocsManager();
+    }
   }
 
   // Local Voice Input (STT) & Output (TTS)
@@ -1746,6 +1950,25 @@
         ? "Read aloud with local Piper TTS"
         : "Local TTS model unavailable";
     });
+
+    if (voiceSelect && Array.isArray(voiceStatus.tts?.voices)) {
+      const voices = voiceStatus.tts.voices;
+      voiceSelect.innerHTML = "";
+      if (voices.length === 0) {
+        const opt = document.createElement("option");
+        opt.value = "";
+        opt.textContent = "No Piper .onnx voices found";
+        voiceSelect.appendChild(opt);
+      } else {
+        voices.forEach((v) => {
+          const opt = document.createElement("option");
+          opt.value = v.id;
+          opt.textContent = v.name;
+          voiceSelect.appendChild(opt);
+        });
+        voiceSelect.value = settings.voiceId || voices.find((v) => v.default)?.id || voices[0].id;
+      }
+    }
   }
 
   function stopActivePlayback() {
@@ -1793,7 +2016,11 @@
       const resp = await fetch("/api/voice/synthesize", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text, speed: settings.voiceSpeed }),
+        body: JSON.stringify({
+          text,
+          speed: settings.voiceSpeed,
+          voice_id: settings.voiceId || undefined,
+        }),
         signal: controller.signal,
       });
       if (!resp.ok) {
@@ -1871,6 +2098,7 @@
     liveTranscribeBusy = true;
     const form = new FormData();
     form.append("audio", blob, "live_recording.webm");
+    if (settings.sttLanguage) form.append("language", settings.sttLanguage);
 
     liveTranscribePromise = (async () => {
       try {
@@ -1951,6 +2179,7 @@
       const blob = new Blob(recordedChunks, { type: mediaRecorder.mimeType || "audio/webm" });
       const form = new FormData();
       form.append("audio", blob, "recording.webm");
+      if (settings.sttLanguage) form.append("language", settings.sttLanguage);
 
       try {
         const res = await apiJson("/api/voice/transcribe", { method: "POST", body: form });
@@ -2079,6 +2308,8 @@
       const llm = data.llm || {};
       const voice = data.voice || {};
       const docs = data.documents || {};
+      const ocr = data.ocr || {};
+      const vec = data.vector_store || {};
 
       kpiAvgTps.textContent = `${sum.avg_tokens_per_sec || 0} tok/s`;
       kpiPeakTps.textContent = `Peak: ${sum.peak_tokens_per_sec || 0} tok/s · ${sum.llm_runs || 0} runs`;
@@ -2119,8 +2350,22 @@
         </div>
         <div class="engine-row">
           <div class="engine-row-left">
+            <span class="engine-row-title">FAISS Vector Store (${escapeHtml(vec.model || "bge-small-en-v1.5")})</span>
+            <span class="engine-row-sub">${vec.indexed_vectors || 0} vectors · ${escapeHtml(vec.engine || "")}</span>
+          </div>
+          <span class="${vec.available ? "badge-ok" : "badge-err"}">${vec.available ? "Ready" : "Missing"}</span>
+        </div>
+        <div class="engine-row">
+          <div class="engine-row-left">
+            <span class="engine-row-title">Tesseract OCR &amp; PyMuPDF</span>
+            <span class="engine-row-sub">${ocr.available ? `v${escapeHtml(ocr.tesseract_version || "ready")}` : "Install tesseract-ocr for scanned PDFs"}</span>
+          </div>
+          <span class="${ocr.available ? "badge-ok" : "badge-err"}">${ocr.available ? "Ready" : "Missing"}</span>
+        </div>
+        <div class="engine-row">
+          <div class="engine-row-left">
             <span class="engine-row-title">Local Knowledge &amp; History (SQLite)</span>
-            <span class="engine-row-sub">${sum.conversation_count || 0} chats · ${docs.document_count || 0} PDFs (${docs.chunk_count || 0} chunks, ${formatBytes(docs.total_bytes || 0)})</span>
+            <span class="engine-row-sub">${sum.conversation_count || 0} chats · ${docs.document_count || 0} docs (${docs.chunk_count || 0} chunks, ${formatBytes(docs.total_bytes || 0)})</span>
           </div>
           <span class="badge-ok">Offline</span>
         </div>
@@ -2172,7 +2417,21 @@
     sendBtn.disabled = isGenerating || messageInput.value.trim().length === 0;
   }
 
-  // Modals
+  // Modals: Settings, Memory & Document Manager
+  async function refreshMemoryPreview() {
+    if (!memoryPreviewText || !activeChatId) return;
+    try {
+      const data = await apiJson(`/api/conversations/${encodeURIComponent(activeChatId)}/memory`);
+      if (data.memory?.summary_text) {
+        memoryPreviewText.textContent = `${data.memory.summary_text} (${data.memory.covered_message_count} turns compacted)`;
+      } else {
+        memoryPreviewText.textContent = "No summarized memory yet for this conversation.";
+      }
+    } catch {
+      memoryPreviewText.textContent = "Memory status unavailable.";
+    }
+  }
+
   function openSettingsModal() {
     systemPromptInput.value = settings.systemPrompt;
     temperatureInput.value = String(settings.temperature);
@@ -2180,13 +2439,270 @@
     maxTokensInput.value = String(settings.maxTokens);
     voiceSpeedInput.value = String(settings.voiceSpeed);
     voiceSpeedValue.textContent = `${settings.voiceSpeed}x`;
+    if (voiceSelect && settings.voiceId) voiceSelect.value = settings.voiceId;
+    if (sttLangSelect) sttLangSelect.value = settings.sttLanguage || "en";
+    if (memoryToggleInput) memoryToggleInput.checked = Boolean(settings.useMemory);
     streamToggleInput.checked = Boolean(settings.streamResponses);
     voiceAutosendInput.checked = Boolean(settings.voiceAutoSend);
     settingsModal.classList.remove("hidden");
+    refreshMemoryPreview();
   }
 
   function closeSettingsModal() {
     settingsModal.classList.add("hidden");
+  }
+
+  function updateSummaryInputsVisibility() {
+    if (!summaryModeSelect) return;
+    const mode = summaryModeSelect.value;
+    if (summaryPagesRow) {
+      summaryPagesRow.classList.toggle("hidden", mode === "compare");
+    }
+    if (summaryTopicInput) {
+      summaryTopicInput.placeholder =
+        mode === "topic"
+          ? "Enter topic to focus on (required for topic summary)"
+          : mode === "section"
+            ? "Optional section/chapter heading (e.g. Chapter 2)"
+            : "Optional focus or keyword";
+    }
+  }
+
+  async function refreshDocsManager() {
+    if (!docsManagerList) return;
+    const showAll = Boolean(docsShowAllInput?.checked);
+    const url = showAll
+      ? "/api/documents?all=true"
+      : `/api/documents?conversation_id=${encodeURIComponent(activeChatId || "")}`;
+    const data = await apiJson(url);
+    workspaceDocs = data.documents || [];
+
+    if (workspaceDocs.length === 0) {
+      docsManagerList.innerHTML = '<div class="chart-empty">No documents uploaded yet. Upload a PDF or scanned image to begin.</div>';
+      return;
+    }
+
+    docsManagerList.innerHTML = "";
+    for (const doc of workspaceDocs) {
+      const row = document.createElement("div");
+      row.className = "doc-manager-row";
+      const checked = selectedDocIds.has(doc.id);
+      const badge =
+        doc.status === "processing"
+          ? '<span class="doc-badge processing">Processing</span>'
+          : doc.status === "error"
+            ? `<span class="doc-badge err" title="${escapeHtml(doc.error || "Document indexing failed")}">Error</span>`
+            : `<span class="doc-badge ocr">${escapeHtml((doc.extraction_method || "pypdf").toUpperCase())}</span>`;
+      row.innerHTML = `
+        <label class="doc-row-main">
+          <input type="checkbox" class="doc-row-check" ${checked && doc.status !== "error" ? "checked" : ""} ${doc.status === "error" ? "disabled" : ""}>
+          <div class="doc-row-info">
+            <span class="doc-row-title">${escapeHtml(doc.filename)} ${badge}</span>
+            <span class="doc-row-sub">${doc.page_count} pages (${doc.ocr_pages || 0} OCR) · ${doc.chunk_count} chunks · ${formatBytes(doc.file_size)}</span>
+          </div>
+        </label>
+        <button type="button" class="danger-outline-btn doc-row-del">Delete</button>
+      `;
+      const cb = row.querySelector(".doc-row-check");
+      cb.addEventListener("change", () => {
+        if (cb.checked) selectedDocIds.add(doc.id);
+        else selectedDocIds.delete(doc.id);
+        renderAttachments();
+      });
+      row.querySelector(".doc-row-del").addEventListener("click", () => deleteDocument(doc.id));
+      docsManagerList.appendChild(row);
+    }
+  }
+
+  async function openDocsModal(presetMode = null) {
+    if (!docsModal) return;
+    if (presetMode && summaryModeSelect) {
+      summaryModeSelect.value = presetMode;
+    }
+    updateSummaryInputsVisibility();
+    docsModal.classList.remove("hidden");
+    await refreshDocsManager().catch(() => {});
+  }
+
+  function closeDocsModal() {
+    docsModal?.classList.add("hidden");
+  }
+
+  function formatSummaryProgressText(ev) {
+    const stage = ev?.stage || "starting";
+    const step = ev?.step || 0;
+    const total = ev?.total || 1;
+    if (stage === "map") return `Analyzing document locally (part ${step} of ${total})...`;
+    if (stage === "map_doc") return `Summarizing ${ev?.filename || `document ${step}`} (${step} of ${total})...`;
+    if (stage === "reduce_fold") return `Combining intermediate notes (${step} of ${total})...`;
+    if (stage === "reduce") return "Synthesizing final structured summary...";
+    if (stage === "single_pass") return "Generating summary from document excerpts...";
+    return "Preparing document excerpts locally...";
+  }
+
+  async function runDocumentSummary() {
+    if (!activeChatId || !runSummaryBtn || isGenerating) return;
+    const mode = summaryModeSelect?.value || "short";
+    const allKnownDocs = [...(activeChat?.documents || []), ...workspaceDocs];
+    const byId = new Map(allKnownDocs.map((d) => [d.id, d]));
+
+    let docIds = getSelectedDocumentIds().filter((id) => {
+      const doc = byId.get(id);
+      return !doc || doc.status === "ready";
+    });
+    if (!docIds.length) {
+      docIds = (activeChat?.documents || []).filter((d) => d.status === "ready").map((d) => d.id);
+    }
+
+    if (!docIds.length) {
+      summaryStatusText.textContent = "No ready documents selected. Upload a PDF or wait for indexing to finish.";
+      return;
+    }
+    if (mode === "compare" && docIds.length < 2) {
+      summaryStatusText.textContent = "Please select at least 2 ready documents to compare.";
+      return;
+    }
+    if (mode === "topic" && !(summaryTopicInput?.value || "").trim()) {
+      summaryStatusText.textContent = "Please enter a topic for Topic-Focused Summary.";
+      return;
+    }
+
+    const targetChatId = activeChatId;
+    const topicVal = summaryTopicInput?.value.trim() || "";
+    const pageStartVal = summaryPageStart?.value || undefined;
+    const pageEndVal = summaryPageEnd?.value || undefined;
+
+    runSummaryBtn.disabled = true;
+    summaryStatusText.textContent = "Starting local summarization in chat...";
+    closeDocsModal();
+    switchView("chat");
+    hideError();
+    setGenerating(true);
+
+    const controller = new AbortController();
+    activeAbortController = controller;
+
+    const docNames = docIds.map((id) => byId.get(id)?.filename).filter(Boolean).join(", ");
+    const tempUserMsg = {
+      role: "user",
+      content: `[${mode.replace("_", " ").toUpperCase()}] ${docNames || "Selected Documents"}${topicVal ? ` — ${topicVal}` : ""}`,
+      timestamp: new Date().toISOString(),
+      _tempSummary: true,
+    };
+    const tempAsstMsg = {
+      role: "assistant",
+      content: "",
+      sources: [],
+      metrics: null,
+      streaming: true,
+      timestamp: new Date().toISOString(),
+      _tempSummary: true,
+    };
+    activeChat.messages.push(tempUserMsg, tempAsstMsg);
+    renderMessages();
+
+    const rows = messagesContainer.querySelectorAll(".message-row.assistant");
+    const lastRow = rows[rows.length - 1];
+    const bubbleEl = lastRow ? lastRow.querySelector(".bubble") : null;
+    const updateProgressBubble = (label) => {
+      if (!bubbleEl) return;
+      bubbleEl.innerHTML = `
+        <div class="loading-bubble" style="padding:0">
+          <div class="typing-dots" aria-hidden="true"><span></span><span></span><span></span></div>
+          <span class="loading-label">${escapeHtml(label)}</span>
+        </div>`;
+      scrollToBottom();
+    };
+    updateProgressBubble("Preparing document excerpts locally...");
+
+    try {
+      const resp = await fetch("/api/documents/summarize/stream", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          conversation_id: targetChatId,
+          document_ids: docIds,
+          mode,
+          topic: topicVal,
+          section_query: topicVal,
+          page_start: pageStartVal,
+          page_end: pageEndVal,
+          save_to_chat: true,
+        }),
+        signal: controller.signal,
+      });
+
+      if (!resp.ok || !resp.body) {
+        const errData = await resp.json().catch(() => ({}));
+        throw new Error(errData.error || `Summarization failed (${resp.status})`);
+      }
+
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let streamError = null;
+      let doneResult = null;
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+
+        const frames = buffer.split("\n\n");
+        buffer = frames.pop() || "";
+
+        for (const frame of frames) {
+          const lines = frame.split("\n");
+          let eventType = "message";
+          const dataLines = [];
+          for (const ln of lines) {
+            if (ln.startsWith("event:")) eventType = ln.slice(6).trim();
+            else if (ln.startsWith("data:")) dataLines.push(ln.slice(5).trim());
+          }
+          if (!dataLines.length) continue;
+          let parsed = {};
+          try {
+            parsed = JSON.parse(dataLines.join("\n"));
+          } catch {
+            continue;
+          }
+          if (eventType === "progress") {
+            const label = formatSummaryProgressText(parsed);
+            summaryStatusText.textContent = label;
+            updateProgressBubble(label);
+          } else if (eventType === "done") {
+            doneResult = parsed;
+          } else if (eventType === "error") {
+            streamError = parsed.error || "Summarization failed.";
+          }
+        }
+      }
+
+      if (streamError) {
+        throw new Error(streamError);
+      }
+
+      if (doneResult) {
+        summaryStatusText.textContent = `Done (${doneResult.strategy}, ${doneResult.batches} batch(es), ${Math.round(doneResult.total_ms || 0)} ms).`;
+      }
+      await refreshConversations();
+      if (activeChat && activeChat.id === targetChatId) {
+        await loadConversation(targetChatId);
+      }
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+      if (activeChat && activeChat.id === targetChatId) {
+        activeChat.messages = activeChat.messages.filter((m) => !m._tempSummary);
+        renderMessages();
+      }
+      const msg = err instanceof Error ? err.message : "Summarization failed.";
+      summaryStatusText.textContent = msg;
+      showError(msg);
+    } finally {
+      activeAbortController = null;
+      setGenerating(false);
+      runSummaryBtn.disabled = false;
+    }
   }
 
   function openRenameModal(chat) {
@@ -2252,8 +2768,9 @@
   attachPdfBtn.addEventListener("click", () => pdfFileInput.click());
   pdfFileInput.addEventListener("change", () => {
     if (pdfFileInput.files?.length) {
-      uploadPdfFiles(pdfFileInput.files);
+      const files = Array.from(pdfFileInput.files);
       pdfFileInput.value = "";
+      uploadPdfFiles(files);
     }
   });
 
@@ -2277,7 +2794,7 @@
     dropOverlay.classList.add("hidden");
     if (e.dataTransfer?.files?.length) {
       e.preventDefault();
-      uploadPdfFiles(e.dataTransfer.files);
+      uploadPdfFiles(Array.from(e.dataTransfer.files));
     }
   });
 
@@ -2362,12 +2879,58 @@
       temperature: Number(temperatureInput.value) || DEFAULT_SETTINGS.temperature,
       maxTokens: Math.min(4096, Math.max(64, Number(maxTokensInput.value) || 1024)),
       voiceSpeed: Number(voiceSpeedInput.value) || 1.0,
+      voiceId: voiceSelect ? voiceSelect.value : settings.voiceId,
+      sttLanguage: sttLangSelect ? sttLangSelect.value : settings.sttLanguage,
+      useMemory: memoryToggleInput ? memoryToggleInput.checked : settings.useMemory,
       streamResponses: streamToggleInput.checked,
       voiceAutoSend: voiceAutosendInput.checked,
     };
     saveSettingsToStorage();
     closeSettingsModal();
   });
+
+  if (summarizeMemoryBtn) {
+    summarizeMemoryBtn.addEventListener("click", async () => {
+      if (!activeChatId) return;
+      summarizeMemoryBtn.disabled = true;
+      memoryPreviewText.textContent = "Summarizing conversation memory locally...";
+      try {
+        await apiJson(`/api/conversations/${encodeURIComponent(activeChatId)}/memory/summarize`, {
+          method: "POST",
+        });
+        await refreshMemoryPreview();
+      } catch (err) {
+        memoryPreviewText.textContent = err instanceof Error ? err.message : "Failed to summarize memory.";
+      } finally {
+        summarizeMemoryBtn.disabled = false;
+      }
+    });
+  }
+
+  if (clearMemoryBtn) {
+    clearMemoryBtn.addEventListener("click", async () => {
+      if (!activeChatId) return;
+      await apiJson(`/api/conversations/${encodeURIComponent(activeChatId)}/memory`, {
+        method: "DELETE",
+      });
+      await refreshMemoryPreview();
+    });
+  }
+
+  // Document Manager & Summary Events
+  if (docsManagerBtn) docsManagerBtn.addEventListener("click", () => openDocsModal());
+  if (closeDocsModalBtn) closeDocsModalBtn.addEventListener("click", closeDocsModal);
+  if (docsModal) {
+    docsModal.addEventListener("click", (e) => {
+      if (e.target === docsModal) closeDocsModal();
+    });
+  }
+  if (docsShowAllInput) docsShowAllInput.addEventListener("change", () => refreshDocsManager().catch(() => {}));
+  if (docsUploadMoreBtn) docsUploadMoreBtn.addEventListener("click", () => pdfFileInput.click());
+  if (summaryModeSelect) summaryModeSelect.addEventListener("change", updateSummaryInputsVisibility);
+  if (runSummaryBtn) runSummaryBtn.addEventListener("click", runDocumentSummary);
+  if (quickSummarizeBtn) quickSummarizeBtn.addEventListener("click", () => openDocsModal("short"));
+  if (quickCompareBtn) quickCompareBtn.addEventListener("click", () => openDocsModal("compare"));
 
   resetSettingsBtn.addEventListener("click", () => {
     settings = { ...DEFAULT_SETTINGS };
@@ -2436,6 +2999,7 @@
       if (!settingsModal.classList.contains("hidden")) closeSettingsModal();
       if (!renameModal.classList.contains("hidden")) closeRenameModal();
       if (!confirmModal.classList.contains("hidden")) closeConfirmModal();
+      if (docsModal && !docsModal.classList.contains("hidden")) closeDocsModal();
     }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
       e.preventDefault();

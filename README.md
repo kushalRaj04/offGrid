@@ -29,40 +29,47 @@ offGrid is a self-hosted, ChatGPT-style web assistant built with **Python Flask*
 ## 3. Architecture & Technologies
 
 ```text
-Browser UI (http://127.0.0.1:5000) — Self-hosted HTML/CSS/JS + Pure SVG Charts
+Browser UI (http://127.0.0.1:5000) — Self-hosted HTML/CSS/JS + Offline LaTeX + Pure SVG Charts
    │
    ├──► Flask Backend (app.py)
-   │       ├── services/storage.py    ──► SQLite WAL (data/assistant.db)
-   │       ├── services/pdf_qa.py     ──► pypdf + overlapping chunker + BM25 ranker
-   │       ├── services/voice.py      ──► PyAV decoder + faster-whisper STT + Piper TTS
-   │       └── services/telemetry.py  ──► psutil host CPU/RAM & llama-server RSS monitor
+   │       ├── services/storage.py       ──► SQLite WAL (conversations, chunks, embedding cache, memory)
+   │       ├── services/ocr.py           ──► pypdf + PyMuPDF + Tesseract OCR (mixed & scanned PDFs/images)
+   │       ├── services/vector_store.py  ──► Sentence-Transformers (bge-small-en-v1.5) + FAISS IndexIDMap2
+   │       ├── services/pdf_qa.py        ──► Overlapping chunker + BM25 + Hybrid RRF ranker
+   │       ├── services/summarizer.py    ──► Hierarchical Map-Reduce & multi-doc comparison
+   │       ├── services/memory.py        ──► Rolling conversation memory & cross-chat recall
+   │       ├── services/voice.py         ──► PyAV + faster-whisper STT + multi-voice Piper TTS
+   │       ├── services/pdf_export.py    ──► Pure-Python multi-page PDF conversation exporter
+   │       ├── services/math_tool.py     ──► Safe Python AST math grounding
+   │       └── services/telemetry.py     ──► psutil host CPU/RAM & llama-server RSS monitor
    │
    └──► Local OpenSet-LLM Server (http://127.0.0.1:8080/v1/chat/completions)
            └── PrismML ternary GGUF weights (e.g., 2B 1.75 bpw) via llama-server
 ```
 
-- **Backend**: Python 3.12, Flask 3.1.3, `flask-cors`, `requests`, `sqlite3` (WAL mode)
+- **Backend**: Python 3.12, Flask 3.1.3, `flask-cors`, `requests`, `sqlite3` (WAL mode), `ThreadPoolExecutor` background indexing
 - **LLM Engine**: OpenSet-LLM (`llama-server` OpenAI-compatible API, enforced loopback-only)
-- **Document QA**: `pypdf` + offline BM25 (`k1=1.5`, `b=0.75`) + phrase boost
-- **Voice Input / Output**: `faster-whisper` (`tiny.en` INT8, `local_files_only=True`) + `av` (PyAV) + `piper-tts` (`en_US-lessac-medium` ONNX)
+- **OCR & Document Extraction**: `pypdf` for selectable text + `PyMuPDF` (`pymupdf`) & `Tesseract OCR` (`pytesseract`) for scanned pages/images
+- **Hybrid RAG**: `BAAI/bge-small-en-v1.5` (`sentence-transformers`, CPU offline) + persistent `FAISS` (`IndexIDMap2`) + Okapi BM25 (`k1=1.5`, `b=0.75`) via Reciprocal Rank Fusion
+- **Voice Input / Output**: `faster-whisper` (`tiny.en` INT8, `local_files_only=True`) + `av` (PyAV) + multi-voice `piper-tts` (ONNX)
 - **Telemetry**: `psutil` + pure-SVG charts
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for detailed module diagrams, SQLite schema, and API reference.
 
 ---
 
 ## 4. Features
 
 ### Currently Implemented
-- **Modern Responsive ChatGPT-Style UI**: Collapsible sidebar, mobile drawer, dark mode and light mode, Markdown tables, syntax-styled code blocks with one-click Copy, and welcome prompt starters.
-- **Persistent Conversation Management**: Local SQLite storage (`data/assistant.db`) with instant search, pinning, renaming, clearing, deletion, Markdown/JSON export, and automatic one-time migration from legacy browser `localStorage` chats.
+- **Modern Responsive ChatGPT-Style UI**: Collapsible sidebar, mobile drawer, dark/light themes, Markdown tables, syntax-highlighted code blocks with Copy, offline LaTeX math rendering, and welcome prompt starters.
+- **Persistent Conversation Management & Memory**: Local SQLite storage (`data/assistant.db`) with instant search, pinning, renaming, PDF/Markdown/JSON export, and automatic rolling conversation memory (`conversation_memories`) with cross-chat recall and manual Summarize/Clear controls.
 - **Real-Time SSE Token Streaming**: Token-by-token streaming via `POST /api/chat/stream` with live cursor, `AbortController` **Stop** support, and backwards-compatible `POST /api/chat`.
-- **Offline PDF Upload & Grounded Document Q&A**: Drag-and-drop or attach `.pdf` files; pages are extracted and indexed locally, with clickable `[Source N]` citations showing filename, page number, relevance score, and excerpt.
-- **Local Voice Input (STT) & Output (TTS)**: Browser microphone recording transcribed locally with `faster-whisper`, plus per-message **Speak / Stop**, speech speed control, and **Auto-Speak** using `piper-tts`.
-- **Performance Dashboard**: Real-time host CPU%, RAM usage, Flask & `llama-server` RSS, average/peak `tok/s`, TTFT, pure-SVG throughput chart, and recent run history (`GET /api/metrics`).
+- **Hybrid OCR + Multi-PDF Document Q&A (BM25 + FAISS)**: Upload multiple PDFs or scanned images; `pypdf` extracts selectable text and `PyMuPDF + Tesseract OCR` handles scanned pages while preserving page numbers. Chunks are deduplicated by SHA-256 hash, embedded locally into persistent FAISS, and queried via Hybrid RAG with `[Source N]` citations and per-document selection checkboxes.
+- **Intelligent Hierarchical Summarization & Comparison**: Document Manager & Summary Studio supporting Short, Detailed, Key Points, Study Notes, Section/Chapter, Topic-Focused (Hybrid RAG), and 2+ Document Comparison using context-safe Map-Reduce.
+- **Live Voice Input (STT) & Multi-Voice Output (TTS)**: Live streaming transcription into the composer box while speaking (`faster-whisper`), STT language selector, plus per-message **Speak / Stop**, Piper voice selector, speech speed control, and **Auto-Speak**.
+- **Performance Dashboard**: Real-time host CPU%, RAM usage, Flask & `llama-server` RSS, OCR & FAISS status, average/peak `tok/s`, TTFT, pure-SVG throughput chart, and recent run history (`GET /api/metrics`).
 
-### Planned Features (Not Yet Implemented)
-- OCR fallback (e.g., Tesseract) for scanned image-only PDFs without embedded text.
-- Hybrid dense vector embeddings alongside BM25 for semantic synonym search.
-- Sliding-window conversation summarization for ultra-long multi-turn chats beyond 4K context.
+### Future Enhancements
 - Sentence-by-sentence streaming TTS synthesis during token generation.
 
 ---
@@ -98,11 +105,12 @@ openset-llm check
 openset-llm install --model 4b   # optional larger model
 ```
 
-### Step 2: Set Up offGrid
+### Step 2: Install Tesseract OCR & Set Up offGrid
 
-Clone the repository and run the setup script (creates `./venv`, installs Python packages, downloads local `faster-whisper tiny.en` + `piper en_US-lessac-medium` models, and creates `.env` from `.env.example`):
+Install the local Tesseract OCR engine (used for scanned PDFs and image uploads) and run the setup script (creates `./venv`, installs CPU-only PyTorch & Python packages, caches `faster-whisper tiny.en`, `piper en_US-lessac-medium`, and `BAAI/bge-small-en-v1.5` locally, and creates `.env` from `.env.example`):
 
 ```bash
+sudo apt-get update && sudo apt-get install -y tesseract-ocr
 git clone https://github.com/kushalRaj04/offGrid.git
 cd offGrid
 chmod +x scripts/setup.sh scripts/start.sh
@@ -171,9 +179,10 @@ Visit **`http://127.0.0.1:5000`** in your browser.
 
 ## 9. Verifying Offline Operation & Running Tests
 
-Run the automated integration test suite (requires OpenSet-LLM running on `127.0.0.1:8080`):
+Run the offline pytest suite (no external network required) and the end-to-end live-LLM integration suite (requires OpenSet-LLM running on `127.0.0.1:8080`):
 
 ```bash
+./venv/bin/pytest -v tests/test_upgrades_pytest.py
 ./venv/bin/python tests/test_offline_assistant.py
 ```
 

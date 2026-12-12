@@ -89,19 +89,51 @@ def decode_audio_to_float32(raw_bytes: bytes, target_rate: int = 16000) -> tuple
 
 
 class LocalVoiceService:
-    """Thread-safe local Whisper STT and Piper TTS manager."""
+    """Thread-safe local Whisper STT and multi-voice Piper TTS manager."""
 
     def __init__(self, stt_model_dir: Path, tts_model_path: Path):
         self.stt_model_dir = Path(stt_model_dir)
         self.tts_model_path = Path(tts_model_path)
+        self.tts_dir = self.tts_model_path.parent
         self._stt_lock = threading.Lock()
         self._tts_lock = threading.Lock()
         self._stt_model: WhisperModel | None = None
-        self._tts_voice: PiperVoice | None = None
+        self._tts_voices: dict[str, PiperVoice] = {}
+
+    def list_tts_voices(self) -> list[dict[str, Any]]:
+        voices: list[dict[str, Any]] = []
+        if self.tts_dir.is_dir():
+            for onnx_path in sorted(self.tts_dir.glob("*.onnx")):
+                voices.append(
+                    {
+                        "id": onnx_path.stem,
+                        "name": onnx_path.stem.replace("_", " ").replace("-", " · "),
+                        "path": str(onnx_path),
+                        "default": onnx_path.resolve() == self.tts_model_path.resolve(),
+                    }
+                )
+        if not voices and self.tts_model_path.is_file():
+            voices.append(
+                {
+                    "id": self.tts_model_path.stem,
+                    "name": self.tts_model_path.stem,
+                    "path": str(self.tts_model_path),
+                    "default": True,
+                }
+            )
+        return voices
+
+    def _resolve_tts_path(self, voice_id: str | None = None) -> Path:
+        if voice_id:
+            candidate = self.tts_dir / f"{Path(voice_id).name}.onnx"
+            if candidate.is_file():
+                return candidate
+        return self.tts_model_path
 
     def get_status(self) -> dict[str, Any]:
         stt_ready = (self.stt_model_dir / "model.bin").is_file()
-        tts_ready = self.tts_model_path.is_file()
+        voices = self.list_tts_voices()
+        tts_ready = self.tts_model_path.is_file() or len(voices) > 0
         return {
             "stt": {
                 "available": stt_ready,
@@ -112,8 +144,9 @@ class LocalVoiceService:
             },
             "tts": {
                 "available": tts_ready,
-                "loaded": self._tts_voice is not None,
-                "model": self.tts_model_path.stem if tts_ready else None,
+                "loaded": len(self._tts_voices) > 0,
+                "model": self.tts_model_path.stem if self.tts_model_path.is_file() else (voices[0]["id"] if voices else None),
+                "voices": voices,
                 "engine": "piper-tts (ONNX CPU)",
                 "path": str(self.tts_model_path),
             },
@@ -137,33 +170,37 @@ class LocalVoiceService:
                 )
         return self._stt_model
 
-    def _get_tts_voice(self) -> PiperVoice:
-        if self._tts_voice is not None:
-            return self._tts_voice
+    def _get_tts_voice(self, voice_id: str | None = None) -> PiperVoice:
+        target_path = self._resolve_tts_path(voice_id)
+        key = str(target_path.resolve())
+        if key in self._tts_voices:
+            return self._tts_voices[key]
         with self._tts_lock:
-            if self._tts_voice is None:
-                if not self.tts_model_path.is_file():
+            if key not in self._tts_voices:
+                if not target_path.is_file():
                     raise FileNotFoundError(
-                        f"Local TTS voice not found at {self.tts_model_path}."
+                        f"Local TTS voice not found at {target_path}."
                     )
-                self._tts_voice = PiperVoice.load(str(self.tts_model_path))
-        return self._tts_voice
+                self._tts_voices[key] = PiperVoice.load(str(target_path))
+        return self._tts_voices[key]
 
-    def transcribe(self, raw_audio_bytes: bytes) -> dict[str, Any]:
+    def transcribe(self, raw_audio_bytes: bytes, language: str | None = None) -> dict[str, Any]:
         t0 = time.perf_counter()
         audio, duration_s = decode_audio_to_float32(raw_audio_bytes)
         if len(audio) < 800:  # < 50ms
             return {
                 "text": "",
-                "language": "en",
+                "language": language or "en",
                 "duration_s": round(duration_s, 2),
                 "inference_ms": round((time.perf_counter() - t0) * 1000, 1),
             }
 
         model = self._get_stt_model()
+        lang_arg = None if not language or language == "auto" else language
         with self._stt_lock:
             segments, info = model.transcribe(
                 audio,
+                language=lang_arg,
                 beam_size=1,
                 vad_filter=True,
                 vad_parameters={"min_silence_duration_ms": 400},
@@ -178,7 +215,12 @@ class LocalVoiceService:
             "inference_ms": round(elapsed_ms, 1),
         }
 
-    def synthesize(self, text: str, speed: float = 1.0) -> tuple[bytes, float]:
+    def synthesize(
+        self,
+        text: str,
+        speed: float = 1.0,
+        voice_id: str | None = None,
+    ) -> tuple[bytes, float]:
         t0 = time.perf_counter()
         spoken = clean_text_for_speech(text)
         if not spoken:
@@ -188,7 +230,7 @@ class LocalVoiceService:
         clamped_speed = max(0.65, min(1.6, float(speed)))
         syn_config = SynthesisConfig(length_scale=1.0 / clamped_speed)
 
-        voice = self._get_tts_voice()
+        voice = self._get_tts_voice(voice_id=voice_id)
         buf = io.BytesIO()
         with self._tts_lock:
             with wave.open(buf, "wb") as wav_file:
